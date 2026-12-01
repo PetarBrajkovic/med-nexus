@@ -94,7 +94,6 @@ fn load_config(map: &HashMap<String, String>) -> Result<Config, ConfigError> {
                 key: (String::from("BIND_ADDR")),
             })?;
 
-    // Optional: unlike the other keys, a missing STATIC_DIR falls back to the default.
     let static_dir = read_env(map, "STATIC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_STATIC_DIR));
@@ -132,9 +131,6 @@ mod tests {
 
     const INDEX: &str = "<h1>hi</h1>";
 
-    /// A throwaway frontend folder: index.html, a stylesheet, and an
-    /// `api/` folder that must never be reachable over HTTP.
-    /// Each test gets its own; it is deleted when the TempDir drops.
     fn static_site() -> TempDir {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("index.html"), INDEX).unwrap();
@@ -184,7 +180,6 @@ mod tests {
 
     #[tokio::test]
     async fn api_prefix_never_reads_from_disk() {
-        // static_dir/api/secret.txt exists, but /api/* belongs to the API router.
         let site = static_site();
         let res = get(site.path().into(), "/api/secret.txt").await;
 

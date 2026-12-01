@@ -18,6 +18,10 @@ Every backlog task runs in three steps:
 
 Never commit the human's uncommitted work in progress along with your own.
 
+## Code style
+
+No code comments (including doc comments) unless the human asks for one. Explanations belong in the lesson and the walkthrough, not in the code.
+
 ## Agent skills
 
 ### Issue tracker
