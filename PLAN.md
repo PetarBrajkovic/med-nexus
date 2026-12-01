@@ -11,9 +11,9 @@ silently drifting.
 ### Change log
 
 - **Backend language: Java/Spring Boot → Rust.** The architecture is unchanged:
-  Rust takes the API service's role, and Python FastAPI keeps the AI work. Both
-  services are hand-coded (no AI codegen) and reviewed task by task. See
-  `docs/adr/0001-rust-api-python-ai-hand-coded.md`.
+  Rust takes the API service's role, and Python FastAPI keeps the AI work.
+- **Implementation workflow:** see
+  `docs/adr/0004-rust-python-agent-written-concept-lessons.md`.
 - **Frontend: React → plain HTML/CSS/JS → TypeScript (no framework).** Kept thin,
   for demonstration only. Compiled with plain `tsc` (no bundler) into
   `frontend/dist`, which Rust serves. Decided in
