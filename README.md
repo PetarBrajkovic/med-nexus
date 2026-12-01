@@ -12,7 +12,7 @@ See [PLAN.md](./PLAN.md) for scope and design. Architecture decisions are in [do
 |---|---|---|
 | `backend/` | API service: auth, MySQL, uploads, history, audit, orchestration | Rust |
 | `ai-service/` | AI service: ingest, chunking, embeddings, hybrid retrieval, reranking, LLM, evaluation | Python |
-| `frontend/` | Thin demo UI, TypeScript (plain `tsc`), no framework | TypeScript |
+| `frontend/` | Thin demo UI, Solid 2.0 SPA built with Vite | TypeScript |
 | `docs/` | ADRs and research notes | — |
 
 ## Local infrastructure (native, no Docker)

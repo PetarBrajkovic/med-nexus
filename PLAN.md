@@ -14,10 +14,9 @@ silently drifting.
   Rust takes the API service's role, and Python FastAPI keeps the AI work.
 - **Implementation workflow:** see
   `docs/adr/0004-rust-python-agent-written-concept-lessons.md`.
-- **Frontend: React → plain HTML/CSS/JS → TypeScript (no framework).** Kept thin,
-  for demonstration only. Compiled with plain `tsc` (no bundler) into
-  `frontend/dist`, which Rust serves. Decided in
-  [MVP slice and backlog order](https://github.com/PetarBrajkovic/med-nexus/issues/16).
+- **Frontend: React → plain HTML/CSS/JS → TypeScript (no framework) → Solid 2.0 SPA.**
+  Kept thin, for demonstration only. Built with Vite into `frontend/dist`, which
+  Rust serves. See `docs/adr/0005-solid-2-spa-frontend.md`.
 - **Docker Compose deferred.** MySQL, Qdrant and Ollama run natively on Windows
   during development. Compose is an optional last step.
 
@@ -154,7 +153,7 @@ tooling is Python-first. They talk over REST.
 
 | Layer | Choice |
 |---|---|
-| Frontend | TypeScript + HTML/CSS (no framework; plain `tsc`, no bundler) |
+| Frontend | Solid 2.0 SPA (TypeScript, Solid Router, Vite; Vitest) |
 | Backend | **Rust** (crate stack: see the wayfinder map) |
 | Relational DB | MySQL |
 | AI service | Python + FastAPI |

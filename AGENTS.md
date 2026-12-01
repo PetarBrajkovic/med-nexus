@@ -4,7 +4,7 @@ Read `PLAN.md` (scope) and `docs/adr/` (decisions) first.
 
 ## Roles
 
-The agent writes the code: `backend/` (Rust), `ai-service/` (Python), `eval/`, and `frontend/` (TypeScript compiled with plain `tsc`, no framework, no bundler). That includes all tests, cleanup, refactoring and optimisation. The human focuses on system design and concepts, not syntax. See ADR 0004.
+The agent writes the code: `backend/` (Rust), `ai-service/` (Python), `eval/`, and `frontend/` (Solid 2.0 SPA in TypeScript, built with Vite; see ADR 0005). That includes all tests, cleanup, refactoring and optimisation. The human focuses on system design and concepts, not syntax. See ADR 0004.
 
 **Exception:** the human hand-codes Python tasks P01–P03. The agent writes only their tests and reviews and teaches. From P04 on, the agent codes Python too.
 
