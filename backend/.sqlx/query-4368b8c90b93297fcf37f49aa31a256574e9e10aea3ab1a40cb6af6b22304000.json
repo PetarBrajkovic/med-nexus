@@ -1,0 +1,12 @@
+{
+  "db_name": "MySQL",
+  "query": "UPDATE documents SET status = 'indexed', error = NULL WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "4368b8c90b93297fcf37f49aa31a256574e9e10aea3ab1a40cb6af6b22304000"
+}

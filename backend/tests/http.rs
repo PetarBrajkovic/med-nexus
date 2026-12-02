@@ -1,10 +1,11 @@
-use std::fs;
+use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header::CONTENT_TYPE},
 };
-use backend::app;
+use backend::{AppState, app, config::Config};
+use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -25,14 +26,33 @@ struct Reply {
     body: String,
 }
 
-async fn send(method: Method, uri: &str) -> Reply {
+fn state(pool: MySqlPool, static_dir: &Path) -> AppState {
+    AppState {
+        pool,
+        config: Arc::new(Config {
+            database_url: String::new(),
+            python_url: String::new(),
+            bind_address: "127.0.0.1:0".parse().unwrap(),
+            static_dir: static_dir.into(),
+        }),
+    }
+}
+
+fn unreachable_pool() -> MySqlPool {
+    MySqlPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(500))
+        .connect_lazy("mysql://nobody@127.0.0.1:1/none")
+        .unwrap()
+}
+
+async fn send_with(pool: MySqlPool, method: Method, uri: &str) -> Reply {
     let site = static_site();
     let req = Request::builder()
         .method(method)
         .uri(uri)
         .body(Body::empty())
         .unwrap();
-    let res = app(site.path().into()).oneshot(req).await.unwrap();
+    let res = app(state(pool, site.path())).oneshot(req).await.unwrap();
 
     let status = res.status();
     let headers = res.headers().clone();
@@ -45,17 +65,29 @@ async fn send(method: Method, uri: &str) -> Reply {
     }
 }
 
+async fn send(method: Method, uri: &str) -> Reply {
+    send_with(unreachable_pool(), method, uri).await
+}
+
 async fn get(uri: &str) -> Reply {
     send(Method::GET, uri).await
 }
 
-#[tokio::test]
-async fn health_returns_ok_json() {
-    let res = get("/api/health").await;
+#[sqlx::test]
+async fn health_reports_db_up(pool: MySqlPool) {
+    let res = send_with(pool, Method::GET, "/api/health").await;
 
     assert_eq!(res.status, StatusCode::OK);
     assert_eq!(res.headers[CONTENT_TYPE], "application/json");
-    assert_eq!(res.body, r#"{"status":"ok"}"#);
+    assert_eq!(res.body, r#"{"status":"ok","db":true}"#);
+}
+
+#[tokio::test]
+async fn health_stays_200_when_db_is_down() {
+    let res = get("/api/health").await;
+
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.body, r#"{"status":"ok","db":false}"#);
 }
 
 #[tokio::test]

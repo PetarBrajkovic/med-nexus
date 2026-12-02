@@ -1,6 +1,4 @@
-use std::path::PathBuf;
-
-use axum::{Json, Router, http::StatusCode, routing::get};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use serde::Serialize;
 use tower_http::{
     services::ServeDir,
@@ -8,12 +6,17 @@ use tower_http::{
 };
 use tracing::Level;
 
+use crate::{AppState, db};
+
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
+    db: bool,
 }
 
-pub fn app(static_dir: PathBuf) -> Router {
+pub fn app(state: AppState) -> Router {
+    let static_dir = state.config.static_dir.clone();
+
     let trace_layer = TraceLayer::new_for_http()
         .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
         .on_response(DefaultOnResponse::new().level(Level::INFO));
@@ -26,10 +29,14 @@ pub fn app(static_dir: PathBuf) -> Router {
         .nest("/api", api)
         .fallback_service(ServeDir::new(static_dir))
         .layer(trace_layer)
+        .with_state(state)
 }
 
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse { status: "ok" })
+async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok",
+        db: db::ping(&state.pool).await,
+    })
 }
 
 async fn api_not_found() -> (StatusCode, &'static str) {

@@ -1,0 +1,12 @@
+{
+  "db_name": "MySQL",
+  "query": "UPDATE documents SET status = 'failed', error = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "f43ada32eb0748fd39c17047f8e2e832295e89ac0e08eb83c1edfd906f4dbc57"
+}

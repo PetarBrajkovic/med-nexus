@@ -1,0 +1,150 @@
+use sqlx::{MySqlPool, types::Json};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "lowercase")]
+pub enum Source {
+    Pubmed,
+    Pdf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "lowercase")]
+pub enum DocumentStatus {
+    Pending,
+    Indexed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPubmedDocument {
+    pub pmid: String,
+    pub title: String,
+    pub journal: Option<String>,
+    pub year: Option<u16>,
+    pub authors: Vec<String>,
+    pub mesh_terms: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Document {
+    pub id: Uuid,
+    pub source: Source,
+    pub title: String,
+    pub status: DocumentStatus,
+    pub error: Option<String>,
+    pub pmid: Option<String>,
+    pub journal: Option<String>,
+    pub year: Option<u16>,
+    pub authors: Vec<String>,
+    pub mesh_terms: Vec<String>,
+}
+
+struct DocumentRow {
+    id: Uuid,
+    source: Source,
+    title: String,
+    status: DocumentStatus,
+    error: Option<String>,
+    pmid: Option<String>,
+    journal: Option<String>,
+    year: Option<u16>,
+    authors: Option<Json<Vec<String>>>,
+    mesh_terms: Option<Json<Vec<String>>>,
+}
+
+impl From<DocumentRow> for Document {
+    fn from(row: DocumentRow) -> Self {
+        Document {
+            id: row.id,
+            source: row.source,
+            title: row.title,
+            status: row.status,
+            error: row.error,
+            pmid: row.pmid,
+            journal: row.journal,
+            year: row.year,
+            authors: row.authors.map(|j| j.0).unwrap_or_default(),
+            mesh_terms: row.mesh_terms.map(|j| j.0).unwrap_or_default(),
+        }
+    }
+}
+
+pub async fn insert_pending_pubmed(
+    pool: &MySqlPool,
+    doc: &NewPubmedDocument,
+) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::new_v4();
+    sqlx::query!(
+        "INSERT INTO documents (id, source, title, status, pmid, journal, year, authors, mesh_terms)
+         VALUES (?, 'pubmed', ?, 'pending', ?, ?, ?, ?, ?)",
+        id,
+        doc.title,
+        doc.pmid,
+        doc.journal,
+        doc.year,
+        Json(&doc.authors),
+        Json(&doc.mesh_terms),
+    )
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+pub async fn find_by_id(pool: &MySqlPool, id: Uuid) -> Result<Option<Document>, sqlx::Error> {
+    let row = sqlx::query_as!(
+        DocumentRow,
+        r#"SELECT id AS "id: Uuid", source AS "source: Source", title,
+                  status AS "status: DocumentStatus", error, pmid, journal, year,
+                  authors AS "authors: Json<Vec<String>>",
+                  mesh_terms AS "mesh_terms: Json<Vec<String>>"
+           FROM documents WHERE id = ?"#,
+        id,
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(Document::from))
+}
+
+pub async fn find_by_pmid(pool: &MySqlPool, pmid: &str) -> Result<Option<Document>, sqlx::Error> {
+    let row = sqlx::query_as!(
+        DocumentRow,
+        r#"SELECT id AS "id: Uuid", source AS "source: Source", title,
+                  status AS "status: DocumentStatus", error, pmid, journal, year,
+                  authors AS "authors: Json<Vec<String>>",
+                  mesh_terms AS "mesh_terms: Json<Vec<String>>"
+           FROM documents WHERE pmid = ?"#,
+        pmid,
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(Document::from))
+}
+
+pub async fn mark_indexed(pool: &MySqlPool, id: Uuid) -> Result<(), sqlx::Error> {
+    let result = sqlx::query!(
+        "UPDATE documents SET status = 'indexed', error = NULL WHERE id = ?",
+        id,
+    )
+    .execute(pool)
+    .await?;
+    require_one_row(result.rows_affected())
+}
+
+pub async fn mark_failed(pool: &MySqlPool, id: Uuid, error: &str) -> Result<(), sqlx::Error> {
+    let result = sqlx::query!(
+        "UPDATE documents SET status = 'failed', error = ? WHERE id = ?",
+        error,
+        id,
+    )
+    .execute(pool)
+    .await?;
+    require_one_row(result.rows_affected())
+}
+
+fn require_one_row(rows_affected: u64) -> Result<(), sqlx::Error> {
+    match rows_affected {
+        0 => Err(sqlx::Error::RowNotFound),
+        _ => Ok(()),
+    }
+}

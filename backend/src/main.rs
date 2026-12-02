@@ -1,6 +1,7 @@
-use std::{collections::HashMap, env};
+use std::{collections::HashMap, env, sync::Arc};
 
-use backend::{app, config::load_config};
+use anyhow::Context;
+use backend::{AppState, app, config::load_config, db};
 use dotenvy::dotenv;
 use tokio::net::TcpListener;
 use tracing::info;
@@ -14,11 +15,23 @@ async fn main() -> anyhow::Result<()> {
     let vars: HashMap<String, String> = env::vars().collect();
     let config = load_config(&vars)?;
 
+    let pool = db::connect(&config.database_url)
+        .await
+        .context("could not connect to MySQL (check DATABASE_URL and that MySQL is running)")?;
+    db::migrate(&pool)
+        .await
+        .context("could not apply database migrations")?;
+    info!("database connected and migrated");
+
     let listener = TcpListener::bind(config.bind_address).await?;
     info!("listening on: {}", listener.local_addr()?);
     info!("serving frontend from: {}", config.static_dir.display());
 
-    axum::serve(listener, app(config.static_dir)).await?;
+    let state = AppState {
+        pool,
+        config: Arc::new(config),
+    };
+    axum::serve(listener, app(state)).await?;
     Ok(())
 }
 
