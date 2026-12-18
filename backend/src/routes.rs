@@ -1,4 +1,8 @@
-use axum::{Json, Router, extract::State, routing::get};
+use axum::{
+    Json, Router,
+    extract::State,
+    routing::{get, post},
+};
 use serde::Serialize;
 use tower_http::{
     services::ServeDir,
@@ -6,7 +10,7 @@ use tower_http::{
 };
 use tracing::Level;
 
-use crate::{AppState, db, error::AppError};
+use crate::{AppState, db, error::AppError, imports};
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -24,6 +28,7 @@ pub fn app(state: AppState) -> Router {
 
     let api = Router::new()
         .route("/health", get(health))
+        .route("/imports/pubmed", post(imports::pubmed))
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(api_not_found);
 
