@@ -1,4 +1,4 @@
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{Json, Router, extract::State, routing::get};
 use serde::Serialize;
 use tower_http::{
     services::ServeDir,
@@ -6,12 +6,13 @@ use tower_http::{
 };
 use tracing::Level;
 
-use crate::{AppState, db};
+use crate::{AppState, db, error::AppError};
 
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
     db: bool,
+    ai: bool,
 }
 
 pub fn app(state: AppState) -> Router {
@@ -23,6 +24,7 @@ pub fn app(state: AppState) -> Router {
 
     let api = Router::new()
         .route("/health", get(health))
+        .method_not_allowed_fallback(method_not_allowed)
         .fallback(api_not_found);
 
     Router::new()
@@ -33,12 +35,25 @@ pub fn app(state: AppState) -> Router {
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+    let (db, ai) = tokio::join!(db::ping(&state.pool), state.python.health());
+    let ai = match ai {
+        Ok(health) => health.status == "ok",
+        Err(error) => {
+            tracing::warn!(?error, "Python health check failed");
+            false
+        }
+    };
     Json(HealthResponse {
         status: "ok",
-        db: db::ping(&state.pool).await,
+        db,
+        ai,
     })
 }
 
-async fn api_not_found() -> (StatusCode, &'static str) {
-    (StatusCode::NOT_FOUND, "Not Found")
+async fn api_not_found() -> AppError {
+    AppError::NotFound
+}
+
+async fn method_not_allowed() -> AppError {
+    AppError::MethodNotAllowed
 }

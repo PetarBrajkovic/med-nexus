@@ -14,13 +14,11 @@ Every backlog task runs in three steps:
 
 1. **Lesson first.** Teach the system-design idea behind the task plus any Rust/Python concepts new to the human (use `teaching-philosophy`, terminal-style with inline mermaid). Offer short snippets to try in the gitignored `playground/` when something is new. Update `docs/LEARNING.md` afterwards.
 2. **Implement.** Write the code and tests, then run the tests. Do not commit yet.
-3. **Walkthrough.** Walk the human through the uncommitted diff: why it's shaped this way, plus any tests worth noting. Commit and close the issue only after the human approves.
+3. **Walkthrough.** Review the uncommitted diff with the human. Commit and close the issue only after the human approves.
 
 Never commit the human's uncommitted work in progress along with your own.
 
-## Code style
-
-No code comments (including doc comments) unless the human asks for one. Explanations belong in the lesson and the walkthrough, not in the code.
+Before writing or refactoring code, writing tests, or giving a walkthrough, read [Implementation and walkthrough](docs/agents/implementation.md).
 
 ## Agent skills
 

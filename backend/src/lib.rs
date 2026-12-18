@@ -1,5 +1,7 @@
 pub mod config;
 pub mod db;
+pub mod error;
+pub mod python;
 mod routes;
 
 use std::sync::Arc;
@@ -13,5 +15,6 @@ pub use routes::app;
 #[derive(Clone)]
 pub struct AppState {
     pub pool: MySqlPool,
+    pub python: python::PythonClient,
     pub config: Arc<Config>,
 }

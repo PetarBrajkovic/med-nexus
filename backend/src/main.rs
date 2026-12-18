@@ -1,7 +1,7 @@
 use std::{collections::HashMap, env, sync::Arc};
 
 use anyhow::Context;
-use backend::{AppState, app, config::load_config, db};
+use backend::{AppState, app, config::load_config, db, python::PythonClient};
 use dotenvy::dotenv;
 use tokio::net::TcpListener;
 use tracing::info;
@@ -15,6 +15,8 @@ async fn main() -> anyhow::Result<()> {
     let vars: HashMap<String, String> = env::vars().collect();
     let config = load_config(&vars)?;
 
+    let python =
+        PythonClient::new(&config.python_url).context("invalid Python client configuration")?;
     let pool = db::connect(&config.database_url)
         .await
         .context("could not connect to MySQL (check DATABASE_URL and that MySQL is running)")?;
@@ -29,6 +31,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState {
         pool,
+        python,
         config: Arc::new(config),
     };
     axum::serve(listener, app(state)).await?;

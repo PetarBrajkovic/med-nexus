@@ -1,0 +1,80 @@
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde_json::json;
+
+use crate::python::PythonError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error("not found")]
+    NotFound,
+    #[error("method not allowed")]
+    MethodNotAllowed,
+    #[error("invalid request: {0}")]
+    BadRequest(String),
+    #[error("database failure")]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Ai(#[from] PythonError),
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = match &self {
+            Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "Not found."),
+            Self::MethodNotAllowed => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "Method not allowed.",
+            ),
+            Self::BadRequest(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "bad_request",
+                "Invalid request.",
+            ),
+            Self::Database(source) => {
+                tracing::error!(?source, "database operation failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "An internal error occurred.",
+                )
+            }
+            Self::Ai(error) => {
+                tracing::warn!(?error, "Python call failed");
+                match error {
+                    PythonError::Timeout(_) => (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "ai_timeout",
+                        "The AI service took too long to respond.",
+                    ),
+                    PythonError::Unavailable(_) => (
+                        StatusCode::BAD_GATEWAY,
+                        "ai_unavailable",
+                        "The AI service is not responding.",
+                    ),
+                    PythonError::Http { status, .. } if status.is_client_error() => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "ai_rejected",
+                        "The AI service rejected the request.",
+                    ),
+                    PythonError::Http { .. } => (
+                        StatusCode::BAD_GATEWAY,
+                        "ai_failure",
+                        "The AI service could not complete the request.",
+                    ),
+                    PythonError::InvalidResponse(_) => (
+                        StatusCode::BAD_GATEWAY,
+                        "ai_invalid_response",
+                        "The AI service did not return a valid response.",
+                    ),
+                }
+            }
+        };
+        let body = json!({ "error": { "code": code, "message": message } });
+        (status, Json(body)).into_response()
+    }
+}
