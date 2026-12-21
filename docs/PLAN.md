@@ -2,7 +2,7 @@
 
 The technical scope and design of MedNexus. Planning and progress are tracked on the
 wayfinder map: [MedNexus build plan (issue #7)](https://github.com/PetarBrajkovic/med-nexus/issues/7).
-Architecture decisions live in [`docs/adr/`](./docs/adr/).
+Architecture decisions live in [`docs/adr/`](./adr/).
 
 The scope in Section 3 is fixed. If any of it changes materially during
 implementation, record the change and the reason in the change log rather than

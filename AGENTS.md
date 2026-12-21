@@ -1,6 +1,6 @@
 # MedNexus — agent instructions
 
-Read `PLAN.md` (scope) and `docs/adr/` (decisions) first.
+Read `docs/PLAN.md` (scope) and `docs/adr/` (decisions) first.
 
 ## Roles
 
@@ -28,4 +28,4 @@ Issues live on GitHub (`PetarBrajkovic/med-nexus`), driven by the `gh` CLI. See 
 
 ### Domain docs
 
-Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root.
+Single-context: `docs/GLOSSARY.md` + `docs/adr/`.

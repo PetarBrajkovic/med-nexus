@@ -4,7 +4,7 @@ A locally-run clinical knowledge assistant built on Retrieval-Augmented Generati
 It retrieves evidence from medical literature, cites it, and supports clinical judgment
 without replacing it. **Not an AI doctor.**
 
-See [PLAN.md](./PLAN.md) for scope and design. Architecture decisions are in [docs/adr/](./docs/adr/).
+See [the plan](./docs/PLAN.md) for scope and design and [the glossary](./docs/GLOSSARY.md) for terminology. Architecture decisions are in [docs/adr/](./docs/adr/).
 
 ## Layout
 
@@ -13,7 +13,7 @@ See [PLAN.md](./PLAN.md) for scope and design. Architecture decisions are in [do
 | `backend/` | API service: auth, MySQL, uploads, history, audit, orchestration | Rust |
 | `ai-service/` | AI service: ingest, chunking, embeddings, hybrid retrieval, reranking, LLM, evaluation | Python |
 | `frontend/` | Thin demo UI, Solid 2.0 SPA built with Vite | TypeScript |
-| `docs/` | ADRs and research notes | — |
+| `docs/` | Project plan, glossary, ADRs and research notes | — |
 
 ## Local infrastructure (native, no Docker)
 
