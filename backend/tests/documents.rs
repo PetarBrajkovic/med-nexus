@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 fn aspirin() -> NewPubmedDocument {
     NewPubmedDocument {
+        ingest_job_id: None,
         pmid: "12345678".into(),
         title: "Aspirin and cardiovascular outcomes".into(),
         journal: Some("The Lancet".into()),

@@ -29,6 +29,7 @@ pub fn app(state: AppState) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/imports/pubmed", post(imports::pubmed))
+        .route("/imports/{id}", get(imports::status))
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(api_not_found);
 

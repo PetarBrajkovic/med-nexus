@@ -1,4 +1,5 @@
 pub mod documents;
+pub(crate) mod jobs;
 
 use std::time::Duration;
 

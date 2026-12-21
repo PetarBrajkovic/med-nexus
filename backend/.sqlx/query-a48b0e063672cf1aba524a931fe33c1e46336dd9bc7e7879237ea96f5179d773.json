@@ -1,0 +1,12 @@
+{
+  "db_name": "MySQL",
+  "query": "INSERT INTO documents (id, source, title, status, pmid, journal, year, authors, mesh_terms, ingest_job_id)\n         VALUES (?, 'pubmed', ?, 'pending', ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": []
+  },
+  "hash": "a48b0e063672cf1aba524a931fe33c1e46336dd9bc7e7879237ea96f5179d773"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "MySQL",
+  "query": "INSERT INTO ingest_jobs (kind, params) VALUES ('pubmed', ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "fe4b6cf22ef7e11038e316d4f2e1229ec4df84881b115beda4bf8cb634f89d6a"
+}

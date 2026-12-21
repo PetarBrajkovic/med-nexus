@@ -18,6 +18,7 @@ pub enum DocumentStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewPubmedDocument {
+    pub ingest_job_id: Option<u64>,
     pub pmid: String,
     pub title: String,
     pub journal: Option<String>,
@@ -76,8 +77,8 @@ pub async fn insert_pending_pubmed(
 ) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::new_v4();
     sqlx::query!(
-        "INSERT INTO documents (id, source, title, status, pmid, journal, year, authors, mesh_terms)
-         VALUES (?, 'pubmed', ?, 'pending', ?, ?, ?, ?, ?)",
+        "INSERT INTO documents (id, source, title, status, pmid, journal, year, authors, mesh_terms, ingest_job_id)
+         VALUES (?, 'pubmed', ?, 'pending', ?, ?, ?, ?, ?, ?)",
         id,
         doc.title,
         doc.pmid,
@@ -85,6 +86,7 @@ pub async fn insert_pending_pubmed(
         doc.year,
         Json(&doc.authors),
         Json(&doc.mesh_terms),
+        doc.ingest_job_id,
     )
     .execute(pool)
     .await?;

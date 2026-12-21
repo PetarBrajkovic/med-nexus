@@ -17,12 +17,7 @@ use wiremock::{
     matchers::{body_json, method, path},
 };
 
-async fn import(
-    pool: &MySqlPool,
-    server: &MockServer,
-    request: Value,
-    status: StatusCode,
-) -> Value {
+fn router(pool: &MySqlPool, server: &MockServer) -> axum::Router {
     let state = AppState {
         pool: pool.clone(),
         python: PythonClient::new(&server.uri()).unwrap(),
@@ -33,13 +28,62 @@ async fn import(
             static_dir: ".".into(),
         }),
     };
+    app(state)
+}
+
+async fn import(
+    pool: &MySqlPool,
+    server: &MockServer,
+    request: Value,
+    status: StatusCode,
+) -> Value {
     let req = Request::post("/api/imports/pubmed")
         .header("content-type", "application/json")
         .body(Body::from(request.to_string()))
         .unwrap();
-    let response = app(state).oneshot(req).await.unwrap();
+    send(router(pool, server), req, status).await
+}
+
+async fn send(router: axum::Router, req: Request<Body>, status: StatusCode) -> Value {
+    let response = router.oneshot(req).await.unwrap();
     assert_eq!(response.status(), status);
     serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+}
+
+async fn start(pool: &MySqlPool, server: &MockServer, request: Value) -> u64 {
+    let body = import(pool, server, request, StatusCode::ACCEPTED).await;
+    let id = body["job_id"].as_u64().unwrap();
+    assert_eq!(body, json!({"job_id":id}));
+    id
+}
+
+async fn poll(router: &axum::Router, id: &str, status: StatusCode) -> Value {
+    let req = Request::get(format!("/api/imports/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    send(router.clone(), req, status).await
+}
+
+async fn finished(api: &axum::Router, id: u64, expected: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let job = poll(api, &id.to_string(), StatusCode::OK).await;
+            if job["status"] != "running" {
+                assert_eq!(job["status"], expected);
+                assert!(job["finished_at"].is_string());
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("job stuck running")
+}
+
+async fn completed(pool: &MySqlPool, server: &MockServer, request: Value) -> Value {
+    let id = start(pool, server, request).await;
+    let job = finished(&router(pool, server), id, "completed").await;
+    json!({"total":job["total"],"indexed":job["indexed"],"failed":job["failed"]})
 }
 
 fn article(pmid: &str) -> Value {
@@ -95,24 +139,45 @@ async fn saves_pending_before_indexing_title_and_abstract(pool: MySqlPool) {
             let docs = r.body_json::<Value>().unwrap();
             tx.send(docs.clone()).unwrap();
             ok(json!({"results":[indexed(&docs["documents"][0])]}))
-                .set_delay(Duration::from_millis(100))
+                .set_delay(Duration::from_millis(500))
         })
         .expect(1)
         .mount(&server)
         .await;
-    let run = import(&pool, &server, request, StatusCode::OK);
-    tokio::pin!(run);
-    let body = tokio::select! { biased;
-        received=rx.recv()=>received.unwrap(),
-        result=&mut run=>panic!("completed without indexing: {result}"),
-    };
+    let id = start(&pool, &server, request.clone()).await;
+    let api = router(&pool, &server);
+    let body = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let job = poll(&api, &id.to_string(), StatusCode::OK).await;
+    assert!(job["started_at"].is_string());
+    assert_eq!(
+        job,
+        json!({"id":id,"kind":"pubmed","status":"running","total":1,
+        "indexed":0,"failed":0,"skipped":0,"started_at":job["started_at"],"finished_at":null})
+    );
+    let params: sqlx::types::Json<Value> =
+        sqlx::query_scalar("SELECT params FROM ingest_jobs WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(params.0, request);
+    let linked: u64 = sqlx::query_scalar("SELECT ingest_job_id FROM documents WHERE pmid = '42'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(linked, id);
     let row = find_by_pmid(&pool, "42").await.unwrap().unwrap();
     assert_eq!(row.status, DocumentStatus::Pending);
     assert_eq!(
         body,
         json!({"documents":[{"document_id":row.id,"pages":[{"text":"Title 42\n\nEvidence","page":null,"section":"Abstract"}]}]})
     );
-    assert_eq!(run.await, json!({"total":1,"indexed":1,"failed":0}));
+    let done = finished(&api, id, "completed").await;
+    assert_eq!(done["indexed"], 1);
+    assert_eq!(done["failed"], 0);
     assert_eq!(
         find_by_pmid(&pool, "42").await.unwrap().unwrap().status,
         DocumentStatus::Indexed
@@ -137,7 +202,7 @@ async fn query_counts_missing_and_matches_reordered_results_by_uuid(pool: MySqlP
         ok(json!({"results":[{"document_id":docs[1]["document_id"],"status":"failed","error":"empty text"},indexed(&docs[0])]}))
     }).expect(1).mount(&server).await;
     assert_eq!(
-        import(&pool, &server, request, StatusCode::OK).await,
+        completed(&pool, &server, request).await,
         json!({"total":3,"indexed":1,"failed":2})
     );
     assert_eq!(
@@ -160,7 +225,7 @@ async fn unavailable_index_leaves_no_pending_rows(pool: MySqlPool) {
         .mount(&server)
         .await;
     assert_eq!(
-        import(&pool, &server, request, StatusCode::OK).await,
+        completed(&pool, &server, request).await,
         json!({"total":2,"indexed":0,"failed":2})
     );
     for id in ["1", "2"] {
@@ -176,7 +241,11 @@ async fn bounds_python_calls_and_continues_after_failed_middle_fetch(pool: MySql
     let ids: Vec<_> = (1..=450).map(|i| i.to_string()).collect();
     for (i, batch) in ids.chunks(200).enumerate() {
         let body = json!({"pmids":batch});
-        post(&server, "/pubmed/resolve", body.clone(), ok(body.clone())).await;
+        let mut reply = ok(body.clone());
+        if i == 2 {
+            reply = reply.set_delay(Duration::from_millis(500));
+        }
+        post(&server, "/pubmed/resolve", body.clone(), reply).await;
         let reply = if i == 1 {
             ResponseTemplate::new(503)
         } else {
@@ -195,10 +264,26 @@ async fn bounds_python_calls_and_continues_after_failed_middle_fetch(pool: MySql
         .expect(2)
         .mount(&server)
         .await;
-    assert_eq!(
-        import(&pool, &server, json!({"pmids":ids}), StatusCode::OK).await,
-        json!({"total":450,"indexed":250,"failed":200})
-    );
+    let id = start(&pool, &server, json!({"pmids":ids})).await;
+    let api = router(&pool, &server);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let job = poll(&api, &id.to_string(), StatusCode::OK).await;
+            assert_eq!(job["status"], "running");
+            if job["failed"] == 200 {
+                assert_eq!(job["total"], 450);
+                assert_eq!(job["indexed"], 200);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("missing progress after the failed batch");
+    let done = finished(&api, id, "completed").await;
+    assert_eq!(done["total"], 450);
+    assert_eq!(done["indexed"], 250);
+    assert_eq!(done["failed"], 200);
     assert!(find_by_pmid(&pool, "201").await.unwrap().is_none());
     assert_eq!(
         find_by_pmid(&pool, "450").await.unwrap().unwrap().status,
@@ -207,9 +292,43 @@ async fn bounds_python_calls_and_continues_after_failed_middle_fetch(pool: MySql
 }
 
 #[sqlx::test]
-async fn rejects_mixed_modes_before_calling_python(pool: MySqlPool) {
+async fn rejects_invalid_requests_before_creating_a_job_or_calling_python(pool: MySqlPool) {
     let server = MockServer::start().await;
     let request = json!({"pmids":["1"],"query":"aspirin","max_results":1});
     import(&pool, &server, request, StatusCode::UNPROCESSABLE_ENTITY).await;
+    let empty = json!({"pmids":[]});
+    import(&pool, &server, empty, StatusCode::UNPROCESSABLE_ENTITY).await;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[sqlx::test]
+async fn distinguishes_invalid_and_unknown_job_ids(pool: MySqlPool) {
+    let server = MockServer::start().await;
+    let api = router(&pool, &server);
+    let invalid = poll(&api, "hello", StatusCode::UNPROCESSABLE_ENTITY).await;
+    assert_eq!(invalid["error"]["code"], "bad_request");
+    let missing = poll(&api, "999", StatusCode::NOT_FOUND).await;
+    assert_eq!(missing["error"]["code"], "not_found");
+}
+
+#[sqlx::test]
+async fn query_resolution_error_interrupts_an_accepted_job(pool: MySqlPool) {
+    let server = MockServer::start().await;
+    let request = json!({"query":"aspirin","max_results":5});
+    post(
+        &server,
+        "/pubmed/resolve",
+        request.clone(),
+        ResponseTemplate::new(503),
+    )
+    .await;
+    let id = start(&pool, &server, request).await;
+    let job = finished(&router(&pool, &server), id, "interrupted").await;
+    assert_eq!(job["indexed"], 0);
+    assert_eq!(job["failed"], 0);
 }
