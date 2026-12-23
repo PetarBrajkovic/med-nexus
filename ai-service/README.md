@@ -37,7 +37,7 @@ Invoke-RestMethod http://127.0.0.1:8040/health
 
 `GET /health` returns HTTP 200 with
 `status: ok` even when dependencies are offline. The `qdrant` and `ollama`
-booleans report HTTP 2xx from `http://127.0.0.1:6333/healthz` and
+booleans report HTTP 2xx from `$QDRANT_URL/healthz` and
 `http://127.0.0.1:11434/api/version` respectively. Checks run concurrently
 with a one-second budget each, without proxies or redirects. They do not
 check collection or model readiness.
@@ -50,7 +50,7 @@ Python needs no database credentials.
 `app/schemas.py` defines the S1 PubMed, indexing and search wire models only.
 Tests read the [contract examples](../docs/api-contract.md) and expand shortened
 UUIDs as in `backend/tests/python.rs`. PubMed and embedding implementations can
-import these models independently; neither is loaded by health checks.
+import these models independently. Health checks never load embedding models.
 
 ## PubMed import
 
@@ -84,3 +84,38 @@ and 500 for unexpected errors. `LOG_LEVEL` defaults to `INFO` (method, path,
 status; no request bodies or query strings). `WARNING` suppresses routine request
 logs; unexpected errors log a traceback at `ERROR`. Restart after changing settings.
 The PubMed tests use saved fixtures and mock HTTP transport, with no NCBI setup.
+
+## Indexing and deletion
+
+Run a local Qdrant server (tested with 1.20.0). These are the defaults;
+override them before starting the service. Use a dedicated collection.
+
+```powershell
+$env:QDRANT_URL = 'http://127.0.0.1:6333'
+$env:QDRANT_COLLECTION = 'mednexus'
+.\.venv\Scripts\python -m app
+```
+
+Startup creates or reuses `dense` (384, cosine) and `sparse` (BM25 with IDF)
+vectors and a `document_id` keyword index. An offline server does not prevent
+startup. Writes retry collection setup and return 503 if Qdrant is unavailable
+or the configured collection is incompatible. Choose another name rather than
+deleting an incompatible collection.
+
+Use `/docs` with the [index example](../docs/api-contract.md#post-index).
+`POST /index` chunks each page separately, numbers chunks from zero across the
+document and loads the [models](MODELS.md) on first use. Empty documents fail
+individually. A retry overwrites matching point IDs and removes stale chunks.
+These are separate writes, so retry after an interrupted replacement. Run one
+service process. `DELETE /documents/{document_id}` returns 204 even on repeat.
+
+Live tests are skipped unless `QDRANT_TEST_URL` is set. They create and remove
+unique test collections, ignoring `QDRANT_COLLECTION`. To include them in the
+full suite, point the tests at a local test server:
+
+```powershell
+$env:QDRANT_TEST_URL = 'http://127.0.0.1:16333'
+.\.venv\Scripts\python -m pytest -q
+```
+
+Use `-m qdrant` for live tests only or `-m "not qdrant"` to exclude them.

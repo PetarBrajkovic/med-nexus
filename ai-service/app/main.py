@@ -1,17 +1,23 @@
 import asyncio
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
+from uuid import UUID
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from qdrant_client.http.exceptions import ApiException
 
+from .indexing import index_document
 from .pubmed import InvalidInput, PubmedClient, PubmedUnavailable
+from .qdrant import ChunkStore, IncompatibleCollection
 from .schemas import (
     FetchRequest,
     FetchResponse,
     HealthResponse,
+    IndexRequest,
+    IndexResponse,
     ResolveRequest,
     ResolveResponse,
 )
@@ -24,7 +30,16 @@ async def lifespan(app: FastAPI):
     logger.setLevel(os.getenv("LOG_LEVEL", "INFO").upper())
     async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
         app.state.pubmed = PubmedClient(client)
-        yield
+        store = ChunkStore()
+        app.state.store = store
+        with closing(store.client):
+            try:
+                await asyncio.to_thread(store.ensure_collection)
+            except ApiException:
+                logger.warning("Qdrant unavailable; will retry on the next write")
+            except IncompatibleCollection:
+                logger.error("Incompatible Qdrant collection: %s", store.name)
+            yield
 
 
 app = FastAPI(title="MedNexus AI", lifespan=lifespan)
@@ -72,10 +87,30 @@ async def reachable(client: httpx.AsyncClient, url: str) -> bool:
 
 
 @app.get("/health")
-async def health() -> HealthResponse:
+async def health(request: Request) -> HealthResponse:
     async with httpx.AsyncClient(trust_env=False, timeout=1) as client:
         qdrant, ollama = await asyncio.gather(
-            reachable(client, "http://127.0.0.1:6333/healthz"),
+            reachable(client, f"{request.app.state.store.url}/healthz"),
             reachable(client, "http://127.0.0.1:11434/api/version"),
         )
     return HealthResponse(status="ok", qdrant=qdrant, ollama=ollama)
+
+
+@app.exception_handler(IncompatibleCollection)
+@app.exception_handler(ApiException)
+async def qdrant_unavailable(request: Request, exc: ApiException | IncompatibleCollection):
+    return JSONResponse({"detail": "Qdrant unavailable"}, status_code=503)
+
+
+@app.post("/index")
+def index(body: IndexRequest, request: Request) -> IndexResponse:
+    store = request.app.state.store
+    store.ensure_collection()
+    return IndexResponse(results=[index_document(store, doc) for doc in body.documents])
+
+
+@app.delete("/documents/{document_id}", status_code=204)
+def delete_document(document_id: UUID, request: Request):
+    store = request.app.state.store
+    store.ensure_collection()
+    store.delete(document_id)
