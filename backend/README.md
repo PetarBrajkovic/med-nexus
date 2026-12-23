@@ -99,3 +99,33 @@ Other failures use the same envelope: `422` (`ai_rejected`), `502`
 (`internal_error`). Unknown `/api` paths return JSON `404` (`not_found`).
 Outside `/api`, browser navigation serves existing files first and falls back
 to `index.html` for SPA routes.
+
+## Browser PubMed import (#64)
+
+Send `POST /api/imports/pubmed` with `Content-Type: application/json` and one
+of these bodies:
+
+```json
+{"pmids":["21645374","18802093"],"similar_per_pmid":2}
+```
+
+```json
+{"query":"metformin gestational diabetes","max_results":100}
+```
+
+Use a nonempty list of PMID strings or a nonblank query with a positive integer
+limit. Only PMID imports accept `similar_per_pmid`, an integer from 0 through
+4294967295. Omit it or use zero to import only the supplied PMIDs. A positive
+value requests up to that many related articles per distinct seed, even for
+seeds already indexed. Invalid bodies return `422` (`bad_request`) without a job.
+
+`202 Accepted` returns `{"job_id":42}`. Poll `GET /api/imports/42` while
+`status` is `running`. For expansion, `total` stays zero until all seed batches
+resolve. It then counts distinct PMIDs across seeds and related articles.
+Already indexed articles count as `skipped` and are not fetched again. On
+`completed`, check `indexed`, `failed` and `skipped` for partial failures.
+
+`POST /api/imports/42/retry` retries only linked failed or pending documents,
+without looking up related articles again. If expansion fails, the job is
+`interrupted` with zero total and nothing imported. Retry returns `409`
+(`import_unresolved`); submit a new import instead.
