@@ -22,7 +22,8 @@ it("checks all services on load and replaces the results on refresh", async () =
     .mockResolvedValueOnce(health(true, false));
   vi.stubGlobal("fetch", request);
   render(() => <App />);
-  expect(screen.getByRole("link").getAttribute("href")).toBe("/");
+  expect(screen.getByRole("link", { name: "Service status" }).getAttribute("href")).toBe("/");
+  expect(screen.getByRole("link", { name: "PubMed import" }).getAttribute("href")).toBe("/import");
   expect(screen.getAllByText("Checking…")).toHaveLength(3);
   expect(await screen.findAllByText("Reachable")).toHaveLength(3);
   expect(request).toHaveBeenCalledWith("/api/health", expect.anything());
@@ -59,3 +60,17 @@ it.each([new Response(null, { status: 503 }), Response.json({ status: "ok", db: 
     expect(screen.getAllByText("Unknown")).toHaveLength(2);
   },
 );
+
+it("serves the import form directly at /import without a health request", () => {
+  const request = vi.fn();
+  vi.stubGlobal("fetch", request);
+  history.replaceState(null, "", "/import");
+  try {
+    render(() => <App />);
+    expect(screen.getByRole("heading", { name: "PubMed import" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start import" })).toBeTruthy();
+    expect(request).not.toHaveBeenCalled();
+  } finally {
+    history.replaceState(null, "", "/");
+  }
+});

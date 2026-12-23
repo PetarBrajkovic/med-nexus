@@ -86,3 +86,17 @@ footer {
   text-align: center;
   border-top: 1px solid #d5e1e6;
 }
+
+nav { display: flex; flex-wrap: wrap; gap: 1.25rem; }
+form, form label { display: grid; gap: 0.4rem; }
+form { margin: 1.5rem 0; gap: 1rem; }
+form button { justify-self: start; }
+input, select, textarea {
+  min-width: 0;
+  padding: 0.6rem;
+  font: inherit;
+  color: inherit;
+  background: white;
+  border: 1px solid #8294a1;
+  border-radius: 0.5rem;
+}
