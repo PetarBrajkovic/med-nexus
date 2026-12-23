@@ -1,0 +1,12 @@
+{
+  "db_name": "MySQL",
+  "query": "UPDATE ingest_jobs SET status = 'interrupted', finished_at = CURRENT_TIMESTAMP\n         WHERE status = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "e1963c3c0b1639ec2a7c45b3f115b2f4e5d49f8768e9e12d9007d7dc4e509e88"
+}

@@ -150,3 +150,80 @@ fn require_one_row(rows_affected: u64) -> Result<(), sqlx::Error> {
         _ => Ok(()),
     }
 }
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct PubmedRow {
+    pub id: Uuid,
+    pub pmid: String,
+    pub indexed: bool,
+}
+
+pub(crate) async fn existing_pubmed(
+    pool: &MySqlPool,
+    pmids: &[String],
+) -> Result<Vec<PubmedRow>, sqlx::Error> {
+    let mut query = sqlx::QueryBuilder::new(
+        "SELECT id, pmid, status = 'indexed' AS indexed FROM documents WHERE pmid IN (",
+    );
+    let mut list = query.separated(", ");
+    for pmid in pmids {
+        list.push_bind(pmid);
+    }
+    query.push(")").build_query_as().fetch_all(pool).await
+}
+
+pub(crate) async fn job_documents(
+    pool: &MySqlPool,
+    job_id: u64,
+) -> Result<Vec<PubmedRow>, sqlx::Error> {
+    sqlx::query_as!(
+        PubmedRow,
+        r#"SELECT id AS "id: Uuid", pmid AS "pmid!", status = 'indexed' AS "indexed!: bool"
+           FROM documents
+           WHERE ingest_job_id = ? AND source = 'pubmed' AND pmid IS NOT NULL
+           ORDER BY pmid"#,
+        job_id,
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub(crate) async fn reuse_pubmed(
+    pool: &MySqlPool,
+    id: Uuid,
+    doc: &NewPubmedDocument,
+) -> Result<(), sqlx::Error> {
+    let result = sqlx::query!(
+        "UPDATE documents SET status = 'pending', error = NULL, ingest_job_id = ?,
+                title = ?, journal = ?, year = ?, authors = ?, mesh_terms = ?
+         WHERE id = ? AND status <> 'indexed'",
+        doc.ingest_job_id,
+        doc.title,
+        doc.journal,
+        doc.year,
+        Json(&doc.authors),
+        Json(&doc.mesh_terms),
+        id,
+    )
+    .execute(pool)
+    .await?;
+    require_one_row(result.rows_affected())
+}
+
+pub(crate) async fn fail_pubmed(
+    pool: &MySqlPool,
+    id: Uuid,
+    job_id: u64,
+    error: &str,
+) -> Result<(), sqlx::Error> {
+    let result = sqlx::query!(
+        "UPDATE documents SET status = 'failed', error = ?, ingest_job_id = ?
+         WHERE id = ? AND status <> 'indexed'",
+        error,
+        job_id,
+        id,
+    )
+    .execute(pool)
+    .await?;
+    require_one_row(result.rows_affected())
+}

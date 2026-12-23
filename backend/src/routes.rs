@@ -30,6 +30,7 @@ pub fn app(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/imports/pubmed", post(imports::pubmed))
         .route("/imports/{id}", get(imports::status))
+        .route("/imports/{id}/retry", post(imports::retry))
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(api_not_found);
 

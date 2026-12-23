@@ -1,0 +1,12 @@
+{
+  "db_name": "MySQL",
+  "query": "UPDATE ingest_jobs SET total = ?, indexed = ?, failed = ?, skipped = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "7004543b89f7399200495809c20138a12df0960e884189f2ae084928b75ee47b"
+}

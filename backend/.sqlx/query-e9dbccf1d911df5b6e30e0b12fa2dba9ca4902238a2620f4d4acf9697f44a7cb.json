@@ -1,0 +1,12 @@
+{
+  "db_name": "MySQL",
+  "query": "UPDATE documents SET status = 'failed', error = ?, ingest_job_id = ?\n         WHERE id = ? AND status <> 'indexed'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "e9dbccf1d911df5b6e30e0b12fa2dba9ca4902238a2620f4d4acf9697f44a7cb"
+}

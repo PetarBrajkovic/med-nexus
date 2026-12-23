@@ -332,3 +332,197 @@ async fn query_resolution_error_interrupts_an_accepted_job(pool: MySqlPool) {
     assert_eq!(job["indexed"], 0);
     assert_eq!(job["failed"], 0);
 }
+
+async fn retry(api: &axum::Router, id: u64, status: StatusCode) -> Value {
+    let req = Request::post(format!("/api/imports/{id}/retry"))
+        .body(Body::empty())
+        .unwrap();
+    send(api.clone(), req, status).await
+}
+
+async fn successful_index(server: &MockServer) {
+    Mock::given(path("/index"))
+        .respond_with(|r: &wiremock::Request| {
+            let body = r.body_json::<Value>().unwrap();
+            let results: Vec<_> = body["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(indexed)
+                .collect();
+            ok(json!({"results":results}))
+        })
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[sqlx::test]
+async fn reimport_skips_indexed_and_retry_is_a_no_op(pool: MySqlPool) {
+    let server = MockServer::start().await;
+    let api = router(&pool, &server);
+    let request = mock_articles(&server, &["11", "12"]).await;
+    successful_index(&server).await;
+    let first = start(&pool, &server, request.clone()).await;
+    let original = finished(&api, first, "completed").await;
+    assert_eq!(original["indexed"], 2);
+    let second = start(&pool, &server, request).await;
+    let job = finished(&api, second, "completed").await;
+    assert_eq!(job["total"], 2);
+    assert_eq!(job["skipped"], 2);
+    assert_eq!(job["indexed"], 0);
+    assert_eq!(job["failed"], 0);
+    for id in [first, second] {
+        assert_eq!(
+            retry(&api, id, StatusCode::ACCEPTED).await,
+            json!({"job_id":id})
+        );
+        let done = finished(&api, id, "completed").await;
+        assert_eq!(done["indexed"], if id == first { 2 } else { 0 });
+        assert_eq!(done["skipped"], if id == first { 0 } else { 2 });
+        assert_eq!(done["failed"], 0);
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+#[sqlx::test]
+async fn reimport_reuses_failed_uuid_and_transfers_job_link(pool: MySqlPool) {
+    let server = MockServer::start().await;
+    let request = mock_articles(&server, &["42"]).await;
+    Mock::given(path("/index"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let failed = completed(&pool, &server, request).await;
+    assert_eq!(failed["failed"], 1);
+    let row = find_by_pmid(&pool, "42").await.unwrap().unwrap();
+    assert_eq!(row.status, DocumentStatus::Failed);
+    server.verify().await;
+    server.reset().await;
+    let request = mock_articles(&server, &["42"]).await;
+    successful_index(&server).await;
+    let id = start(&pool, &server, request).await;
+    let done = finished(&router(&pool, &server), id, "completed").await;
+    assert_eq!(done["indexed"], 1);
+    assert_eq!(done["failed"], 0);
+    let requests = server.received_requests().await.unwrap();
+    let body = requests.last().unwrap().body_json::<Value>().unwrap();
+    assert_eq!(body["documents"][0]["document_id"], json!(row.id));
+    let saved = find_by_pmid(&pool, "42").await.unwrap().unwrap();
+    assert_eq!(saved.id, row.id);
+    assert_eq!(saved.status, DocumentStatus::Indexed);
+    assert_eq!(saved.error, None);
+    let linked: u64 = sqlx::query_scalar("SELECT ingest_job_id FROM documents WHERE id = ?")
+        .bind(row.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(linked, id);
+}
+
+#[sqlx::test]
+async fn restart_and_retry_recovers_only_linked_failed_and_pending_rows(pool: MySqlPool) {
+    let server = MockServer::start().await;
+    let api = router(&pool, &server);
+    sqlx::query(
+        "INSERT INTO ingest_jobs (id, kind, params, total, skipped, failed) VALUES
+        (1, 'pubmed', '{}', 4, 1, 1), (2, 'pubmed', '{}', 1, 0, 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO documents (id, source, title, status, pmid, ingest_job_id) VALUES
+        (UUID_TO_BIN(UUID()), 'pubmed', 'Title 1', 'indexed', '1', 1),
+        (UUID_TO_BIN(UUID()), 'pubmed', 'Title 2', 'failed', '2', 1),
+        (UUID_TO_BIN(UUID()), 'pubmed', 'Title 3', 'pending', '3', 1),
+        (UUID_TO_BIN(UUID()), 'pubmed', 'Title 4', 'pending', '4', 2)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let failed = find_by_pmid(&pool, "2").await.unwrap().unwrap();
+    let pending = find_by_pmid(&pool, "3").await.unwrap().unwrap();
+    let conflict = retry(&api, 1, StatusCode::CONFLICT).await;
+    assert_eq!(conflict["error"]["code"], "job_running");
+    assert!(conflict["error"]["message"].is_string());
+    assert_eq!(
+        retry(&api, 999, StatusCode::NOT_FOUND).await["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(backend::db::interrupt_running(&pool).await.unwrap(), 2);
+    assert_eq!(backend::db::interrupt_running(&pool).await.unwrap(), 0);
+    finished(&api, 1, "interrupted").await;
+    post(
+        &server,
+        "/pubmed/fetch",
+        json!({"pmids":["2","3"]}),
+        ok(json!({"documents":[article("2"),article("3")],"missing":[]})),
+    )
+    .await;
+    successful_index(&server).await;
+    assert_eq!(
+        retry(&api, 1, StatusCode::ACCEPTED).await,
+        json!({"job_id":1})
+    );
+    let job = finished(&api, 1, "completed").await;
+    assert_eq!(job["total"], 4);
+    assert_eq!(job["indexed"], 3);
+    assert_eq!(job["failed"], 0);
+    assert_eq!(job["skipped"], 1);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let body = requests[1].body_json::<Value>().unwrap();
+    assert_eq!(body["documents"][0]["document_id"], json!(failed.id));
+    assert_eq!(body["documents"][1]["document_id"], json!(pending.id));
+    finished(&api, 2, "interrupted").await;
+    assert_eq!(
+        find_by_pmid(&pool, "4").await.unwrap().unwrap().status,
+        DocumentStatus::Pending
+    );
+}
+
+#[sqlx::test]
+async fn retry_fetch_failure_keeps_the_row_retryable_without_double_counting(pool: MySqlPool) {
+    let server = MockServer::start().await;
+    let api = router(&pool, &server);
+    let request = mock_articles(&server, &["42"]).await;
+    Mock::given(path("/index"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let id = start(&pool, &server, request.clone()).await;
+    assert_eq!(finished(&api, id, "completed").await["failed"], 1);
+    server.verify().await;
+    server.reset().await;
+    post(
+        &server,
+        "/pubmed/fetch",
+        request.clone(),
+        ResponseTemplate::new(503),
+    )
+    .await;
+    retry(&api, id, StatusCode::ACCEPTED).await;
+    let failed = finished(&api, id, "completed").await;
+    assert_eq!(failed["failed"], 1);
+    assert_eq!(failed["indexed"], 0);
+    let row = find_by_pmid(&pool, "42").await.unwrap().unwrap();
+    assert_eq!(row.status, DocumentStatus::Failed);
+    assert!(row.error.unwrap().contains("/pubmed/fetch"));
+    server.verify().await;
+    server.reset().await;
+    post(
+        &server,
+        "/pubmed/fetch",
+        request,
+        ok(json!({"documents":[article("42")],"missing":[]})),
+    )
+    .await;
+    successful_index(&server).await;
+    retry(&api, id, StatusCode::ACCEPTED).await;
+    let done = finished(&api, id, "completed").await;
+    assert_eq!(done["failed"], 0);
+    assert_eq!(done["indexed"], 1);
+}

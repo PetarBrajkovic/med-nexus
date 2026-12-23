@@ -1,0 +1,12 @@
+{
+  "db_name": "MySQL",
+  "query": "UPDATE documents SET status = 'pending', error = NULL, ingest_job_id = ?,\n                title = ?, journal = ?, year = ?, authors = ?, mesh_terms = ?\n         WHERE id = ? AND status <> 'indexed'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "6e6b73f7631a7c6dd7020841697b54f5be406c4af26d2d19c93724c66dda90b4"
+}
