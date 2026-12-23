@@ -58,6 +58,27 @@ class ChunkStore:
                 self.name, "document_id", models.PayloadSchemaType.KEYWORD, wait=True
             )
 
+    def query(
+        self, vectors: dict[str, list[float] | models.SparseVector], limit: int
+    ) -> list[models.ScoredPoint]:
+        if len(vectors) == 1:
+            name, vector = next(iter(vectors.items()))
+            return self.client.query_points(
+                self.name, query=vector, using=name, limit=limit, with_payload=True
+            ).points
+
+        prefetch = [
+            models.Prefetch(query=vector, using=name, limit=limit)
+            for name, vector in vectors.items()
+        ]
+        return self.client.query_points(
+            self.name,
+            prefetch=prefetch,
+            query=models.FusionQuery(fusion=models.Fusion.RRF),
+            limit=limit,
+            with_payload=True,
+        ).points
+
     def replace(self, document_id: UUID, chunks: list[dict], vectors: list[ChunkEmbedding]):
         points = [
             models.PointStruct(

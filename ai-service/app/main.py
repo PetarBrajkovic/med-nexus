@@ -20,7 +20,10 @@ from .schemas import (
     IndexResponse,
     ResolveRequest,
     ResolveResponse,
+    SearchRequest,
+    SearchResponse,
 )
+from .search import search
 
 logger = logging.getLogger("mednexus")
 
@@ -36,7 +39,7 @@ async def lifespan(app: FastAPI):
             try:
                 await asyncio.to_thread(store.ensure_collection)
             except ApiException:
-                logger.warning("Qdrant unavailable; will retry on the next write")
+                logger.warning("Qdrant unavailable; will retry on the next collection access")
             except IncompatibleCollection:
                 logger.error("Incompatible Qdrant collection: %s", store.name)
             yield
@@ -114,3 +117,8 @@ def delete_document(document_id: UUID, request: Request):
     store = request.app.state.store
     store.ensure_collection()
     store.delete(document_id)
+
+
+@app.post("/search")
+def search_chunks(body: SearchRequest, request: Request) -> SearchResponse:
+    return search(request.app.state.store, body)

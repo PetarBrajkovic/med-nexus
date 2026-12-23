@@ -119,3 +119,30 @@ $env:QDRANT_TEST_URL = 'http://127.0.0.1:16333'
 ```
 
 Use `-m qdrant` for live tests only or `-m "not qdrant"` to exclude them.
+
+## Search
+
+After indexing, use `POST /search` in `/docs` with the
+[contract example](../docs/api-contract.md#post-search). By default Qdrant
+fuses dense and BM25 rankings with reciprocal rank fusion (RRF). The service
+requests `max(20, top_k)` candidates per branch and after fusion, then scores
+query/chunk pairs with `BAAI/bge-reranker-base` and returns up to `top_k` chunks.
+The first nonempty reranked search loads the ONNX model once per process.
+Allow about 1.1 GB for the additional Hugging Face download in the
+[FastEmbed cache](MODELS.md). No extra packages are needed.
+
+For ablations, `retrieval` also accepts `dense` or `sparse`. With `rerank: false`,
+`score` is the Qdrant score (RRF for hybrid, cosine or BM25 for one branch).
+Otherwise it is the raw cross-encoder score, which can be negative. These
+scores are not probabilities or comparable across modes.
+
+To warm the models and reproduce the rank and timing check on 21 short synthetic
+chunks, set `QDRANT_TEST_URL` as above and run:
+
+```powershell
+.\.venv\Scripts\python -m pytest -qs tests/test_search.py -m qdrant
+```
+
+This times five alternating warm requests per mode (`top_k: 5`) through
+FastAPI's in-process test client, including local Qdrant but excluding indexing,
+model loading and Rust. Longer chunks can take substantially longer to rerank.

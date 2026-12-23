@@ -1,26 +1,10 @@
-import os
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from qdrant_client import QdrantClient, models
+from qdrant_client import models
 
 from app.main import app
-
-
-@pytest.fixture
-def collection(monkeypatch):
-    url = os.getenv("QDRANT_TEST_URL")
-    if not url:
-        pytest.skip("Set QDRANT_TEST_URL to run live Qdrant tests")
-    monkeypatch.setenv("QDRANT_URL", url)
-    name = os.environ["QDRANT_COLLECTION"]
-    db = QdrantClient(url=url, trust_env=False)
-    try:
-        yield db, name
-    finally:
-        db.delete_collection(name)
-        db.close()
 
 
 @pytest.mark.qdrant
