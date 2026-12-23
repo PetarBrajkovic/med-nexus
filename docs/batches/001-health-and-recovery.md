@@ -19,6 +19,12 @@ Base `79912961b8e7298d2135a03f3225178502ea46ea`. Included #52 `b316824`,
    Retry refetches abstracts for persisted failed/pending documents. Re-import
    PMIDs not saved before interruption.
 
+Review correction for #37 (`96e9726`): mixed batches persist skipped counts
+before fetching other documents. Retrying an interrupted zero-total job returns
+409 `import_unresolved` rather than reporting false success. A completed empty
+job remains retryable. Regression tests cover both findings; the checks below
+were repeated after the fix, including the browser outage and restoration.
+
 ## Reproduce on Windows
 
 Follow the three service READMEs. Use a dedicated MySQL database and the
@@ -32,7 +38,7 @@ Stop only the test Python process, refresh, restart it and refresh again.
 ## Verification
 
 - Integration: migrations, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (49 passed) and offline locked build passed. See `backend/tests/imports.rs`
+  `cargo test` (51 passed) and offline locked build passed. See `backend/tests/imports.rs`
   for recovery and retry cases using real MySQL and test-only Python responses.
 - Fresh Python 3.14 install, seven imports, `pip check` and pytest (27 passed).
   Frontend clean install, Vitest (6 passed), strict type check and build passed.
