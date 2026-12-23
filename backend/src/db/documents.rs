@@ -227,3 +227,29 @@ pub(crate) async fn fail_pubmed(
     .await?;
     require_one_row(result.rows_affected())
 }
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct EvidenceMetadata {
+    pub id: Uuid,
+    pub title: String,
+    pub pmid: Option<String>,
+    pub journal: Option<String>,
+    pub year: Option<u16>,
+}
+
+pub(crate) async fn evidence_metadata(
+    pool: &MySqlPool,
+    ids: &[Uuid],
+) -> Result<Vec<EvidenceMetadata>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut query = sqlx::QueryBuilder::new(
+        "SELECT id, title, pmid, journal, year FROM documents WHERE id IN (",
+    );
+    let mut list = query.separated(", ");
+    for id in ids {
+        list.push_bind(id);
+    }
+    query.push(")").build_query_as().fetch_all(pool).await
+}

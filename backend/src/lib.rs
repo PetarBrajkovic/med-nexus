@@ -4,6 +4,7 @@ pub mod error;
 mod imports;
 pub mod python;
 mod routes;
+mod search;
 
 use std::sync::Arc;
 

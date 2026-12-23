@@ -80,7 +80,8 @@ pub enum IndexResult {
     Failed { document_id: Uuid, error: String },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SearchRequest {
     pub query: String,
     pub top_k: u32,
