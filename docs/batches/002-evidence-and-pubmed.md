@@ -29,7 +29,7 @@ on Rust to load the SPA. Try duplicate PMIDs without expansion at Python's
 `/docs`. Run `cargo test --test http` for ranked results with wiremock.
 
 - Rust fmt, all-target Clippy with warnings denied, 55 tests including MySQL,
-  and SQLX_OFFLINE locked build passed. Python pip check and 57 tests passed
+  and SQLX_OFFLINE locked build passed. Python pip check and 58 tests passed
   with NCBI fixtures and real BGE/BM25 inference. Frontend clean install,
   six Vitest tests, type check and build passed.
 - Local HTTP smoke on Rust 3102 and Python 8102: DB and AI healthy, SPA deep
@@ -39,3 +39,11 @@ on Rust to load the SPA. Try duplicate PMIDs without expansion at Python's
   fetch returned 503 and a Rust query import transitioned to interrupted.
 - No live NCBI, Qdrant server or successful live retrieval verified. Indexing,
   retrieval and browser workflows remain for #47, #49, #53, #63 and #54.
+
+## Review correction
+
+#43 `9ee08a2` rejects nonempty ESearch error entries with 422 even if NCBI
+also returns IDs. A saved invalid-field fixture reproduced the previous 200.
+The Python suite and live local smoke above passed again after correction.
+Revisit PMID validation before Rust job creation (one malformed ID can fail
+its batch) and exclusion of stale vectors for pending or failed rows in #47/#49.
