@@ -11,6 +11,8 @@ use crate::python::PythonError;
 pub enum AppError {
     #[error("job already running")]
     JobRunning,
+    #[error("import interrupted without a resolved PMID list")]
+    ImportUnresolved,
     #[error("not found")]
     NotFound,
     #[error("method not allowed")]
@@ -30,6 +32,11 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 "job_running",
                 "This job is already running.",
+            ),
+            Self::ImportUnresolved => (
+                StatusCode::CONFLICT,
+                "import_unresolved",
+                "No PMID list was saved before interruption. Start a new import.",
             ),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "Not found."),
             Self::MethodNotAllowed => (
