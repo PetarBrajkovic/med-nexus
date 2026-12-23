@@ -1,16 +1,16 @@
 use axum::{
     Json, Router,
     extract::State,
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use serde::Serialize;
 use tower_http::{
-    services::ServeDir,
+    services::{ServeDir, ServeFile},
     trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
 };
 use tracing::Level;
 
-use crate::{AppState, db, error::AppError, imports};
+use crate::{AppState, db, error::AppError, imports, search};
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -28,6 +28,7 @@ pub fn app(state: AppState) -> Router {
 
     let api = Router::new()
         .route("/health", get(health))
+        .route("/search", post(search::search))
         .route("/imports/pubmed", post(imports::pubmed))
         .route("/imports/{id}", get(imports::status))
         .route("/imports/{id}/retry", post(imports::retry))
@@ -36,7 +37,10 @@ pub fn app(state: AppState) -> Router {
 
     Router::new()
         .nest("/api", api)
-        .fallback_service(ServeDir::new(static_dir))
+        .route("/api/", any(api_not_found))
+        .fallback_service(
+            ServeDir::new(&static_dir).fallback(ServeFile::new(static_dir.join("index.html"))),
+        )
         .layer(trace_layer)
         .with_state(state)
 }
