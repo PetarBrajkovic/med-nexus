@@ -14,6 +14,7 @@ use tokio::{
     task::JoinHandle,
     time::{Duration, sleep},
 };
+use uuid::Uuid;
 
 use crate::{
     AppState,
@@ -28,6 +29,7 @@ use crate::{
     },
 };
 
+static PUBMED_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const BATCH_SIZE: usize = 200;
 
 pub(crate) async fn status(
@@ -70,12 +72,36 @@ pub(crate) async fn pubmed(
         ));
     }
     let job_id = jobs::create_pubmed(&state.pool, &request).await?;
-    let pool = state.pool.clone();
-    tokio::spawn(async move {
-        let worker = tokio::spawn(run(state, job_id, request));
-        supervise(&pool, job_id, worker).await;
-    });
+    launch(state.pool.clone(), job_id, run(state, job_id, request));
     Ok((StatusCode::ACCEPTED, Json(Accepted { job_id })))
+}
+
+pub(crate) async fn retry(
+    State(state): State<AppState>,
+    path: Result<Path<u64>, PathRejection>,
+) -> Result<(StatusCode, Json<Accepted>), AppError> {
+    let Path(job_id) = path.map_err(|error| AppError::BadRequest(error.to_string()))?;
+    if !jobs::reopen_pubmed(&state.pool, job_id).await? {
+        let job = jobs::find(&state.pool, job_id)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        if job.kind != "pubmed" && job.status != "running" {
+            return Err(AppError::BadRequest("expected a PubMed job".into()));
+        }
+        return Err(AppError::JobRunning);
+    }
+    launch(state.pool.clone(), job_id, retry_documents(state, job_id));
+    Ok((StatusCode::ACCEPTED, Json(Accepted { job_id })))
+}
+
+fn launch(
+    pool: MySqlPool,
+    job_id: u64,
+    work: impl Future<Output = Result<(), AppError>> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        supervise(&pool, job_id, tokio::spawn(work)).await;
+    });
 }
 
 async fn supervise(pool: &MySqlPool, job_id: u64, worker: JoinHandle<Result<(), AppError>>) {
@@ -122,15 +148,69 @@ async fn run(state: AppState, job_id: u64, request: ImportRequest) -> Result<(),
         .into_iter()
         .filter(|p| seen.insert(p.clone()))
         .collect();
-    let total = unique.len();
-    let mut indexed = 0;
-    let mut failed = 0;
-    jobs::progress(&state.pool, job_id, total, indexed, failed).await?;
+    let mut counts = jobs::Progress {
+        total: unique.len(),
+        ..Default::default()
+    };
+    jobs::progress(&state.pool, job_id, &counts).await?;
     for batch in unique.chunks(BATCH_SIZE) {
-        let successes = import_batch(&state, job_id, batch, resolve_ids).await?;
-        indexed += successes;
-        failed += batch.len() - successes;
-        jobs::progress(&state.pool, job_id, total, indexed, failed).await?;
+        let _writer = PUBMED_WRITER.lock().await;
+        let rows = documents::existing_pubmed(&state.pool, batch).await?;
+        let mut existing = HashMap::new();
+        let mut indexed = HashSet::new();
+        for row in rows {
+            if row.indexed {
+                indexed.insert(row.pmid);
+            } else {
+                existing.insert(row.pmid, row.id);
+            }
+        }
+        let work: Vec<_> = batch
+            .iter()
+            .filter(|p| !indexed.contains(*p))
+            .cloned()
+            .collect();
+        counts.skipped += batch.len() - work.len();
+        let successes = import_batch(&state, job_id, &work, resolve_ids, &existing).await?;
+        counts.indexed += successes;
+        counts.failed += work.len() - successes;
+        jobs::progress(&state.pool, job_id, &counts).await?;
+    }
+    Ok(())
+}
+
+async fn retry_documents(state: AppState, job_id: u64) -> Result<(), AppError> {
+    let _writer = PUBMED_WRITER.lock().await;
+    let job = jobs::find(&state.pool, job_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let rows = documents::job_documents(&state.pool, job_id).await?;
+    let mut pmids = Vec::new();
+    let mut existing = HashMap::new();
+    let mut already_indexed = 0;
+    for row in rows {
+        if row.indexed {
+            already_indexed += 1;
+        } else {
+            pmids.push(row.pmid.clone());
+            existing.insert(row.pmid, row.id);
+        }
+    }
+    let indexed = already_indexed.max(job.indexed as usize);
+    let skipped = job.skipped as usize;
+    let accounted = indexed + skipped + pmids.len();
+    let mut counts = jobs::Progress {
+        total: accounted.max(job.total as usize),
+        indexed,
+        skipped,
+        failed: (job.total as usize).saturating_sub(accounted),
+    };
+    jobs::progress(&state.pool, job_id, &counts).await?;
+    for batch in pmids.chunks(BATCH_SIZE) {
+        let successes = import_batch(&state, job_id, batch, false, &existing).await?;
+        counts.indexed += successes;
+        counts.failed += batch.len() - successes;
+        jobs::progress(&state.pool, job_id, &counts).await?;
     }
     Ok(())
 }
@@ -140,52 +220,43 @@ async fn import_batch(
     job_id: u64,
     pmids: &[String],
     resolve_ids: bool,
+    existing: &HashMap<String, Uuid>,
 ) -> Result<usize, AppError> {
-    if resolve_ids {
-        let request = ResolveRequest::ByPmids {
-            pmids: pmids.to_vec(),
-            similar_per_pmid: None,
-        };
-        match state.python.resolve(&request).await {
-            Ok(response) if response.pmids == pmids => (),
-            Ok(_) => {
-                tracing::warn!(job_id, "unexpected resolved PMIDs");
-                return Ok(0);
-            }
-            Err(error) => {
-                tracing::warn!(job_id, ?error, "PMID resolution failed");
-                return Ok(0);
-            }
-        }
+    if pmids.is_empty() {
+        return Ok(0);
     }
-    let fetched = match state
-        .python
-        .fetch(&FetchRequest {
-            pmids: pmids.to_vec(),
-        })
-        .await
-    {
-        Ok(response) => response,
+    let (articles, missing) = match fetch_articles(state, pmids, resolve_ids).await {
+        Ok(articles) => (articles, "Missing PubMed article".to_owned()),
         Err(error) => {
-            tracing::warn!(job_id, ?error, "PubMed fetch failed");
-            return Ok(0);
+            tracing::warn!(job_id, %error, "could not fetch PubMed articles");
+            (Vec::new(), error)
         }
     };
     let mut expected: HashSet<_> = pmids.iter().map(String::as_str).collect();
     let mut documents = Vec::new();
-    for article in fetched.documents {
+    for article in articles {
         if !expected.remove(article.pmid.as_str()) {
             continue;
         }
-        match save(state, job_id, article).await {
+        let previous = existing.get(&article.pmid).copied();
+        match save(state, job_id, article, previous).await {
             Ok(document) => documents.push(document),
             Err(sqlx::Error::Database(error))
                 if error.is_unique_violation()
                     || error.code().is_some_and(|code| code.starts_with("22")) =>
             {
                 tracing::warn!(job_id, ?error, "invalid or duplicate PubMed document");
+                if let Some(id) = previous {
+                    documents::fail_pubmed(&state.pool, id, job_id, "Invalid PubMed metadata")
+                        .await?;
+                }
             }
             Err(error) => return Err(error.into()),
+        }
+    }
+    for pmid in expected {
+        if let Some(&id) = existing.get(pmid) {
+            documents::fail_pubmed(&state.pool, id, job_id, &missing).await?;
         }
     }
     if documents.is_empty() {
@@ -193,6 +264,35 @@ async fn import_batch(
     }
     let request = IndexRequest { documents };
     index_batch(state, request).await
+}
+
+async fn fetch_articles(
+    state: &AppState,
+    pmids: &[String],
+    resolve_ids: bool,
+) -> Result<Vec<PubmedDocument>, String> {
+    if resolve_ids {
+        let request = ResolveRequest::ByPmids {
+            pmids: pmids.to_vec(),
+            similar_per_pmid: None,
+        };
+        let resolved = state
+            .python
+            .resolve(&request)
+            .await
+            .map_err(|error| error.to_string())?;
+        if resolved.pmids != pmids {
+            return Err("Unexpected resolved PMIDs".into());
+        }
+    }
+    state
+        .python
+        .fetch(&FetchRequest {
+            pmids: pmids.to_vec(),
+        })
+        .await
+        .map(|response| response.documents)
+        .map_err(|error| error.to_string())
 }
 
 async fn index_batch(state: &AppState, request: IndexRequest) -> Result<usize, AppError> {
@@ -232,6 +332,7 @@ async fn save(
     state: &AppState,
     job_id: u64,
     article: PubmedDocument,
+    previous: Option<Uuid>,
 ) -> Result<IndexDocument, sqlx::Error> {
     let metadata = NewPubmedDocument {
         ingest_job_id: Some(job_id),
@@ -242,7 +343,13 @@ async fn save(
         authors: article.authors,
         mesh_terms: article.mesh_terms,
     };
-    let document_id = documents::insert_pending_pubmed(&state.pool, &metadata).await?;
+    let document_id = match previous {
+        Some(id) => {
+            documents::reuse_pubmed(&state.pool, id, &metadata).await?;
+            id
+        }
+        None => documents::insert_pending_pubmed(&state.pool, &metadata).await?,
+    };
     let mut text = metadata.title;
     if let Some(body) = article.r#abstract {
         text.push_str("\n\n");
@@ -269,7 +376,17 @@ mod tests {
         let id = jobs::create_pubmed(&pool, &serde_json::json!({"pmids":["1","2"]}))
             .await
             .unwrap();
-        jobs::progress(&pool, id, 2, 1, 0).await.unwrap();
+        jobs::progress(
+            &pool,
+            id,
+            &jobs::Progress {
+                total: 2,
+                indexed: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let limited = MySqlPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(Duration::from_millis(100))

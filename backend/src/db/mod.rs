@@ -1,5 +1,6 @@
 pub mod documents;
 pub(crate) mod jobs;
+pub use jobs::interrupt_running;
 
 use std::time::Duration;
 

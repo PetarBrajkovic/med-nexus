@@ -9,6 +9,8 @@ use crate::python::PythonError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
+    #[error("job already running")]
+    JobRunning,
     #[error("not found")]
     NotFound,
     #[error("method not allowed")]
@@ -24,6 +26,11 @@ pub enum AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, code, message) = match &self {
+            Self::JobRunning => (
+                StatusCode::CONFLICT,
+                "job_running",
+                "This job is already running.",
+            ),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "Not found."),
             Self::MethodNotAllowed => (
                 StatusCode::METHOD_NOT_ALLOWED,

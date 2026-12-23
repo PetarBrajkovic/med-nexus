@@ -26,6 +26,10 @@ async fn main() -> anyhow::Result<()> {
     info!("database connected and migrated");
 
     let listener = TcpListener::bind(config.bind_address).await?;
+    let interrupted = db::interrupt_running(&pool)
+        .await
+        .context("could not recover running ingest jobs")?;
+    info!(interrupted, "marked running ingest jobs interrupted");
     info!("listening on: {}", listener.local_addr()?);
     info!("serving frontend from: {}", config.static_dir.display());
 
