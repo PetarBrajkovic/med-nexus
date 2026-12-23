@@ -1,5 +1,7 @@
 # Learning log
 
+Since ADR 0006, use [batch handoffs](batches/) for completed work and this log only for actual teaching sessions. Link each new entry to the batch and record what the learner demonstrated, not just what shipped.
+
 One entry per lesson: the concepts covered, how well they landed, and what to revisit. Later sessions read this to pick up where the last one stopped.
 
 ## Covered by hand (R01–R06)

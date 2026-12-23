@@ -2,30 +2,9 @@
 
 Read `docs/PLAN.md` (scope) and `docs/adr/` (decisions) first.
 
-## Roles
+Agents write all code and tests, including Python and eval. ADR 0006 replaces per-task lessons. Use `docs/GLOSSARY.md` for domain terms and `docs/api-contract.md` for service boundaries. Use live integrations in the app; fakes belong only in tests.
 
-The agent writes the code: `backend/` (Rust), `ai-service/` (Python), `eval/`, and `frontend/` (Solid 2.0 SPA in TypeScript, built with Vite; see ADR 0005). That includes all tests, cleanup, refactoring and optimisation. The human focuses on system design and concepts, not syntax. See ADR 0004.
-
-**Exception:** the human hand-codes Python tasks P01–P03. The agent writes only their tests and reviews and teaches. From P04 on, the agent codes Python too.
-
-## Task loop
-
-Every backlog task runs in three steps:
-
-1. **Lesson first.** Teach the system-design idea behind the task plus any Rust/Python concepts new to the human (use `teaching-philosophy`, terminal-style with inline mermaid). Offer short snippets to try in the gitignored `playground/` when something is new. Update `docs/LEARNING.md` afterwards.
-2. **Implement.** Write the code and tests, then run the tests. Do not commit yet.
-3. **Walkthrough.** Review the uncommitted diff with the human. Commit and close the issue only after the human approves.
-
-Never commit the human's uncommitted work in progress along with your own.
-
-Before writing or refactoring code, writing tests, or giving a walkthrough, read [Implementation and walkthrough](docs/agents/implementation.md).
-
-## Agent skills
-
-### Issue tracker
-
-Issues live on GitHub (`PetarBrajkovic/med-nexus`), driven by the `gh` CLI. See `docs/agents/issue-tracker.md`.
-
-### Domain docs
-
-Single-context: `docs/GLOSSARY.md` + `docs/adr/`.
+- **Orchestrate / run the next N tasks:** follow [orchestration](docs/agents/orchestration.md). Only the parent dispatches children or changes GitHub state. See [issue tracker](docs/agents/issue-tracker.md).
+- **Implement or test one assignment:** read [implementation](docs/agents/implementation.md). Commit only your work on the assigned branch. Never include human work in progress.
+- **Review a batch:** follow [review](docs/agents/review.md). **Combine, verify or land it:** follow [integration](docs/agents/integration.md). Require explicit human approval before merging to main or closing delivered issues.
+- **Teach or walk through code on request:** read [teaching](docs/agents/teaching.md) and [implementation](docs/agents/implementation.md). Teaching is separate from delivery.

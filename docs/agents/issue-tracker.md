@@ -38,6 +38,10 @@ Create a GitHub issue.
 
 Read it as in **Read an issue** above.
 
+## Delivery batches
+
+For delivery, use the active milestone and [orchestration](orchestration.md) rather than the single-ticket wayfinder queue below. Only the orchestrator claims tickets, records failures and resolves delivered work after approved integration. Use a role, exclusive paths, goal, interfaces, checks and native blockers per ticket. Check ownership even when GitHub reports zero blockers.
+
 ## Wayfinding operations
 
 Used by `/wayfinder`. The **map** is a single issue with **child** issues as tickets.

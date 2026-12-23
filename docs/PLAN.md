@@ -12,8 +12,8 @@ silently drifting.
 
 - **Backend language: Java/Spring Boot → Rust.** The architecture is unchanged:
   Rust takes the API service's role, and Python FastAPI keeps the AI work.
-- **Implementation workflow:** see
-  `docs/adr/0004-rust-python-agent-written-concept-lessons.md`.
+- **Implementation workflow:** agent-written batches, independent review, human
+  approval before merge and on-demand teaching. See [ADR 0006](adr/0006-agent-batches.md).
 - **Frontend: React → plain HTML/CSS/JS → TypeScript (no framework) → Solid 2.0 SPA.**
   Kept thin, for demonstration only. Built with Vite into `frontend/dist`, which
   Rust serves. See `docs/adr/0005-solid-2-spa-frontend.md`.
