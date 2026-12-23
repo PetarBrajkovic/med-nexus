@@ -294,10 +294,19 @@ async fn bounds_python_calls_and_continues_after_failed_middle_fetch(pool: MySql
 #[sqlx::test]
 async fn rejects_invalid_requests_before_creating_a_job_or_calling_python(pool: MySqlPool) {
     let server = MockServer::start().await;
-    let request = json!({"pmids":["1"],"query":"aspirin","max_results":1});
-    import(&pool, &server, request, StatusCode::UNPROCESSABLE_ENTITY).await;
-    let empty = json!({"pmids":[]});
-    import(&pool, &server, empty, StatusCode::UNPROCESSABLE_ENTITY).await;
+    for request in [
+        json!({"pmids":["1"],"query":"aspirin","max_results":1}),
+        json!({"pmids":[]}),
+        json!({"query":"aspirin","max_results":1,"similar_per_pmid":0}),
+        json!({"pmids":["1"],"similar_per_pmid":-1}),
+        json!({"pmids":["1"],"similar_per_pmid":1.5}),
+        json!({"pmids":["1"],"similar_per_pmid":"2"}),
+        json!({"pmids":["1"],"similar_per_pmid":null}),
+        json!({"pmids":["1"],"similar_per_pmid":4294967296_u64}),
+    ] {
+        let error = import(&pool, &server, request, StatusCode::UNPROCESSABLE_ENTITY).await;
+        assert_eq!(error["error"]["code"], "bad_request");
+    }
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_jobs")
         .fetch_one(&pool)
         .await
@@ -609,4 +618,145 @@ async fn interrupted_mixed_batch_preserves_skips_on_retry(pool: MySqlPool) {
     let saved = find_by_pmid(&pool, "2").await.unwrap().unwrap();
     assert_eq!(saved.id, pending.id);
     assert_eq!(saved.status, DocumentStatus::Indexed);
+}
+
+#[sqlx::test]
+async fn expands_indexed_seeds_and_retries_only_failed_related_articles(pool: MySqlPool) {
+    let server = MockServer::start().await;
+    let api = router(&pool, &server);
+    let mut seed = mock_articles(&server, &["1"]).await;
+    seed["similar_per_pmid"] = json!(0);
+    successful_index(&server).await;
+    assert_eq!(completed(&pool, &server, seed).await["indexed"], 1);
+    server.verify().await;
+    server.reset().await;
+
+    let request = json!({"pmids":["1"],"similar_per_pmid":1});
+    post(
+        &server,
+        "/pubmed/resolve",
+        request.clone(),
+        ok(json!({"pmids":["1","2"]})),
+    )
+    .await;
+    let related = json!({"pmids":["2"]});
+    let reply = ok(json!({"documents":[article("2")],"missing":[]}));
+    post(&server, "/pubmed/fetch", related.clone(), reply.clone()).await;
+    Mock::given(path("/index"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let id = start(&pool, &server, request).await;
+    let job = finished(&api, id, "completed").await;
+    assert_eq!(job["total"], 2);
+    assert_eq!(job["skipped"], 1);
+    assert_eq!(job["failed"], 1);
+    assert_eq!(job["indexed"], 0);
+    let failed = find_by_pmid(&pool, "2").await.unwrap().unwrap();
+    assert_eq!(failed.status, DocumentStatus::Failed);
+    server.verify().await;
+    server.reset().await;
+
+    post(&server, "/pubmed/fetch", related, reply).await;
+    successful_index(&server).await;
+    retry(&api, id, StatusCode::ACCEPTED).await;
+    let done = finished(&api, id, "completed").await;
+    assert_eq!(done["total"], 2);
+    assert_eq!(done["skipped"], 1);
+    assert_eq!(done["failed"], 0);
+    assert_eq!(done["indexed"], 1);
+    let saved = find_by_pmid(&pool, "2").await.unwrap().unwrap();
+    assert_eq!(saved.id, failed.id);
+    assert_eq!(saved.status, DocumentStatus::Indexed);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[sqlx::test]
+async fn deduplicates_expansion_across_seed_batches_before_bounded_fetches(pool: MySqlPool) {
+    let server = MockServer::start().await;
+    let ids: Vec<_> = (1..=203).map(|i| i.to_string()).collect();
+    let mut seeds = ids[..201].to_vec();
+    seeds.insert(1, "1".into());
+    post(
+        &server,
+        "/pubmed/resolve",
+        json!({"pmids":&ids[..200],"similar_per_pmid":2}),
+        ok(json!({"pmids":&ids[..202]})),
+    )
+    .await;
+    post(
+        &server,
+        "/pubmed/resolve",
+        json!({"pmids":["201"],"similar_per_pmid":2}),
+        ok(json!({"pmids":["201","202","203"]})),
+    )
+    .await;
+    post(
+        &server,
+        "/pubmed/fetch",
+        json!({"pmids":&ids[..200]}),
+        ok(json!({"documents":[],"missing":&ids[..200]})),
+    )
+    .await;
+    post(
+        &server,
+        "/pubmed/fetch",
+        json!({"pmids":["201","202","203"]}),
+        ok(json!({"documents":[article("201"),article("202"),article("203")],"missing":[]})),
+    )
+    .await;
+    successful_index(&server).await;
+    let request = json!({"pmids":seeds,"similar_per_pmid":2});
+    let result = completed(&pool, &server, request).await;
+    assert_eq!(result, json!({"total":203,"indexed":3,"failed":200}));
+    let calls = server.received_requests().await.unwrap();
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[1].url.path(), "/pubmed/resolve");
+}
+
+#[sqlx::test]
+async fn failed_expansion_discards_earlier_batches_and_requires_new_import(pool: MySqlPool) {
+    let server = MockServer::start().await;
+    let api = router(&pool, &server);
+    let ids: Vec<_> = (1..=201).map(|i| i.to_string()).collect();
+    post(
+        &server,
+        "/pubmed/resolve",
+        json!({"pmids":&ids[..200],"similar_per_pmid":1}),
+        ok(json!({"pmids":ids})),
+    )
+    .await;
+    post(
+        &server,
+        "/pubmed/resolve",
+        json!({"pmids":["201"],"similar_per_pmid":1}),
+        ResponseTemplate::new(503),
+    )
+    .await;
+    let id = start(&pool, &server, json!({"pmids":ids,"similar_per_pmid":1})).await;
+    let job = finished(&api, id, "interrupted").await;
+    for field in ["total", "indexed", "failed", "skipped"] {
+        assert_eq!(job[field], 0);
+    }
+    let error = retry(&api, id, StatusCode::CONFLICT).await;
+    assert_eq!(error["error"]["code"], "import_unresolved");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[sqlx::test]
+async fn expansion_without_the_requested_seeds_interrupts_before_fetch(pool: MySqlPool) {
+    let server = MockServer::start().await;
+    let request = json!({"pmids":["1","2"],"similar_per_pmid":1});
+    post(
+        &server,
+        "/pubmed/resolve",
+        request.clone(),
+        ok(json!({"pmids":["1","3"]})),
+    )
+    .await;
+    let id = start(&pool, &server, request).await;
+    let job = finished(&router(&pool, &server), id, "interrupted").await;
+    assert_eq!(job["total"], 0);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

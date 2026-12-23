@@ -46,8 +46,19 @@ pub(crate) async fn status(
 #[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum ImportRequest {
-    Pmids { pmids: Vec<String> },
-    Query { query: String, max_results: u32 },
+    Pmids {
+        pmids: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        similar_per_pmid: u32,
+    },
+    Query {
+        query: String,
+        max_results: u32,
+    },
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize)]
@@ -62,7 +73,7 @@ pub(crate) async fn pubmed(
     let Json(request) = body.map_err(|e| AppError::BadRequest(e.to_string()))?;
     let valid = match &request {
         ImportRequest::Query { query, max_results } => !query.trim().is_empty() && *max_results > 0,
-        ImportRequest::Pmids { pmids } => {
+        ImportRequest::Pmids { pmids, .. } => {
             !pmids.is_empty() && pmids.iter().all(|p| !p.trim().is_empty())
         }
     };
@@ -131,26 +142,56 @@ async fn supervise(pool: &MySqlPool, job_id: u64, worker: JoinHandle<Result<(), 
     }
 }
 
+fn unique_pmids(mut pmids: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    pmids.retain(|pmid| seen.insert(pmid.clone()));
+    pmids
+}
+
+async fn expand_pmids(
+    state: &AppState,
+    seeds: Vec<String>,
+    similar_per_pmid: u32,
+) -> Result<Vec<String>, AppError> {
+    let mut expanded = seeds.clone();
+    for batch in seeds.chunks(BATCH_SIZE) {
+        let request = ResolveRequest::ByPmids {
+            pmids: batch.to_vec(),
+            similar_per_pmid: Some(similar_per_pmid),
+        };
+        let resolved = state.python.resolve(&request).await?;
+        if !resolved.pmids.starts_with(batch) {
+            return Err(AppError::ImportUnresolved);
+        }
+        expanded.extend(resolved.pmids.into_iter().skip(batch.len()));
+    }
+    Ok(unique_pmids(expanded))
+}
+
 async fn run(state: AppState, job_id: u64, request: ImportRequest) -> Result<(), AppError> {
-    let resolve_ids = matches!(request, ImportRequest::Pmids { .. });
-    let pmids = match request {
+    let (unique, resolve_ids) = match request {
         ImportRequest::Query { query, max_results } => {
-            state
+            let resolved = state
                 .python
                 .resolve(&ResolveRequest::ByQuery {
                     query,
                     max_results: Some(max_results),
                 })
-                .await?
-                .pmids
+                .await?;
+            (unique_pmids(resolved.pmids), false)
         }
-        ImportRequest::Pmids { pmids } => pmids,
+        ImportRequest::Pmids {
+            pmids,
+            similar_per_pmid,
+        } => {
+            let seeds = unique_pmids(pmids);
+            if similar_per_pmid == 0 {
+                (seeds, true)
+            } else {
+                (expand_pmids(&state, seeds, similar_per_pmid).await?, false)
+            }
+        }
     };
-    let mut seen = HashSet::new();
-    let unique: Vec<_> = pmids
-        .into_iter()
-        .filter(|p| seen.insert(p.clone()))
-        .collect();
     let mut counts = jobs::Progress {
         total: unique.len(),
         ..Default::default()
