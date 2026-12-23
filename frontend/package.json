@@ -1,0 +1,24 @@
+{
+  "name": "mednexus-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@solidjs/router": "^2.0.1",
+    "@solidjs/web": "^2.0.6",
+    "solid-js": "^2.0.6"
+  },
+  "devDependencies": {
+    "@solidjs/testing-library": "^1.0.0-rc.2",
+    "@solidjs/vite-plugin": "^3.0.1",
+    "@types/node": "^26.6.12",
+    "jsdom": "^31.3.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2"
+  }
+}
