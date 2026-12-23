@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID Version="1">12</PMID>
+      <Article>
+        <Journal>
+          <JournalIssue><PubDate><Year>2021</Year></PubDate></JournalIssue>
+          <Title>Plant Biology</Title>
+        </Journal>
+        <ArticleTitle>Growth of <i>Arabidopsis</i> under CO<sub>2</sub> enrichment.</ArticleTitle>
+        <Abstract><AbstractText>Growth increased.</AbstractText></Abstract>
+        <AuthorList>
+          <Author><LastName>Smith</LastName><ForeName>Jane</ForeName><Initials>J</Initials></Author>
+          <Author><CollectiveName>Plant Study Group</CollectiveName></Author>
+        </AuthorList>
+      </Article>
+      <MeshHeadingList>
+        <MeshHeading><DescriptorName>Plants</DescriptorName><QualifierName>growth</QualifierName></MeshHeading>
+        <MeshHeading><DescriptorName>Carbon Dioxide</DescriptorName></MeshHeading>
+      </MeshHeadingList>
+    </MedlineCitation>
+  </PubmedArticle>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID>31</PMID>
+      <Article>
+        <Journal>
+          <JournalIssue><PubDate><MedlineDate>Winter 1997-1998</MedlineDate></PubDate></JournalIssue>
+          <Title>Nutrition</Title>
+        </Journal>
+        <ArticleTitle>Iron absorption</ArticleTitle>
+        <Abstract>
+          <AbstractText Label="METHODS">We measured <b>iron</b> levels.</AbstractText>
+          <AbstractText Label="RESULTS">No change.</AbstractText>
+        </Abstract>
+      </Article>
+    </MedlineCitation>
+  </PubmedArticle>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID>4</PMID>
+      <Article><ArticleTitle>Editorial</ArticleTitle></Article>
+    </MedlineCitation>
+  </PubmedArticle>
+  <PubmedBookArticle>
+    <BookDocument>
+      <PMID>20</PMID>
+      <Book>
+        <BookTitle>Plant physiology</BookTitle>
+        <PubDate><Year>2020</Year></PubDate>
+      </Book>
+    </BookDocument>
+  </PubmedBookArticle>
+</PubmedArticleSet>

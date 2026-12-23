@@ -1,3 +1,4 @@
+import logging
 import os
 from ipaddress import ip_address
 
@@ -18,4 +19,5 @@ def bind_address() -> tuple[str, int]:
 
 if __name__ == "__main__":
     host, port = bind_address()
-    uvicorn.run(app, host=host, port=port)
+    logging.basicConfig()
+    uvicorn.run(app, host=host, port=port, access_log=False)
