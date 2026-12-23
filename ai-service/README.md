@@ -35,7 +35,7 @@ In a second terminal, open <http://127.0.0.1:8040/docs> or run:
 Invoke-RestMethod http://127.0.0.1:8040/health
 ```
 
-`GET /health` is the only application route. It returns HTTP 200 with
+`GET /health` returns HTTP 200 with
 `status: ok` even when dependencies are offline. The `qdrant` and `ollama`
 booleans report HTTP 2xx from `http://127.0.0.1:6333/healthz` and
 `http://127.0.0.1:11434/api/version` respectively. Checks run concurrently
@@ -51,3 +51,36 @@ Python needs no database credentials.
 Tests read the [contract examples](../docs/api-contract.md) and expand shortened
 UUIDs as in `backend/tests/python.rs`. PubMed and embedding implementations can
 import these models independently; neither is loaded by health checks.
+
+## PubMed import
+
+Before launching, set `NCBI_EMAIL` to a monitored contact address and optionally
+`NCBI_TOOL` (default `mednexus`) in the same PowerShell session. Follow the
+[NCBI usage and registration guidelines](https://www.ncbi.nlm.nih.gov/books/NBK25497/).
+For example, replace the placeholder address before use:
+
+```powershell
+$env:NCBI_EMAIL = 'your-contact@example.org'
+$env:LOG_LEVEL = 'INFO'
+.\.venv\Scripts\python -m app
+```
+
+The optional `NCBI_API_KEY` environment variable raises the shared limit from
+3 to 10 E-utilities requests per second. Supply it privately; never put a key in
+source control or a URL. Run one service process: the limiter is process-local,
+not shared with other programs using the same IP or key. The client sends tool,
+email, key (if set) and query or PMIDs as HTTPS form fields to NCBI. Use public
+literature queries only. Without an email, calls requiring NCBI return 503;
+health and local PMID deduplication still work.
+
+- `POST /pubmed/resolve`: query search defaults to 100 results. PMID lists keep
+  their first-seen order. Omit `similar_per_pmid` or set it to zero for local
+  resolution; a positive limit adds related articles after the input PMIDs.
+- `POST /pubmed/fetch`: send 1–200 PMIDs. Absent abstracts are `null`; omitted
+  records are listed in `missing`. See `/docs` for request and response models.
+
+Errors have a `detail` field: 422 for invalid input, 503 for unavailable PubMed
+and 500 for unexpected errors. `LOG_LEVEL` defaults to `INFO` (method, path,
+status; no request bodies or query strings). `WARNING` suppresses routine request
+logs; unexpected errors log a traceback at `ERROR`. Restart after changing settings.
+The PubMed tests use saved fixtures and mock HTTP transport, with no NCBI setup.

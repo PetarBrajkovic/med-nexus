@@ -24,11 +24,12 @@ def test_rejects_non_loopback_or_hostname(monkeypatch, host):
         bind_address()
 
 
-def test_only_health_is_published():
+def test_published_routes():
     with TestClient(app) as client:
         assert client.get("/docs").status_code == 200
         paths = client.get("/openapi.json").json()["paths"]
-        assert list(paths) == ["/health"]
+        assert "post" in paths["/pubmed/resolve"]
+        assert "post" in paths["/pubmed/fetch"]
         assert "get" in paths["/health"]
 
 

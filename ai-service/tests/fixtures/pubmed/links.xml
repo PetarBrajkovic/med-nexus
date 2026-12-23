@@ -1,0 +1,23 @@
+<eLinkResult>
+  <LinkSet>
+    <DbFrom>pubmed</DbFrom><IdList><Id>12</Id></IdList>
+    <LinkSetDb>
+      <DbTo>pubmed</DbTo><LinkName>pubmed_pubmed</LinkName>
+      <Link><Id>12</Id></Link><Link><Id>7</Id></Link>
+      <Link><Id>9</Id></Link><Link><Id>11</Id></Link>
+    </LinkSetDb>
+  </LinkSet>
+  <LinkSet>
+    <DbFrom>pubmed</DbFrom><IdList><Id>31</Id></IdList>
+    <LinkSetDb>
+      <DbTo>pubmed</DbTo><LinkName>pubmed_pubmed_reviews</LinkName>
+      <Link><Id>100</Id></Link>
+    </LinkSetDb>
+    <LinkSetDb>
+      <DbTo>pubmed</DbTo><LinkName>pubmed_pubmed</LinkName>
+      <Link><Id>31</Id></Link><Link><Id>4</Id></Link>
+      <Link><Id>7</Id></Link><Link><Id>8</Id></Link>
+    </LinkSetDb>
+  </LinkSet>
+  <LinkSet><DbFrom>pubmed</DbFrom><IdList><Id>5</Id></IdList></LinkSet>
+</eLinkResult>
