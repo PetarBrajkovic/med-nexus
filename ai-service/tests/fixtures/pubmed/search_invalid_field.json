@@ -1,0 +1,6 @@
+{
+  "esearchresult": {
+    "idlist": ["42"],
+    "errorlist": {"fieldsnotfound": ["unknownfield"]}
+  }
+}

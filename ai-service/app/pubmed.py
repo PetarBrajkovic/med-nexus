@@ -104,9 +104,17 @@ class PubmedClient:
     async def _search(self, query: str, limit: int) -> list[str]:
         response = await self._post("esearch", term=query, retmax=limit, retmode="json")
         try:
-            ids = response.json()["esearchresult"]["idlist"]
+            result = response.json()["esearchresult"]
         except (ValueError, KeyError, TypeError) as exc:
             raise PubmedUnavailable("Invalid PubMed search response") from exc
+        if not isinstance(result, dict):
+            raise PubmedUnavailable("Invalid PubMed search response")
+        errors = result.get("errorlist", {})
+        if not isinstance(errors, dict):
+            raise PubmedUnavailable("Invalid PubMed search response")
+        if any(errors.values()):
+            raise InvalidInput("PubMed rejected the search query")
+        ids = result.get("idlist")
         if not isinstance(ids, list) or not all(map(valid_pmid, ids)):
             raise PubmedUnavailable("Invalid PubMed search IDs")
         return list(dict.fromkeys(ids))[:limit]

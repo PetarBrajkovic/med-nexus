@@ -76,6 +76,16 @@ def test_search(upstream, monkeypatch, caplog):
     assert "plants" not in caplog.text
 
 
+def test_search_rejects_query_errors_even_with_ids(upstream):
+    query = "iron[unknownfield]"
+    params = {"term": [query], "retmax": ["100"], "retmode": ["json"]}
+    upstream("esearch", params, "search_invalid_field.json")
+    with TestClient(app) as client:
+        response = client.post("/pubmed/resolve", json={"query": query})
+    assert response.status_code == 422
+    assert response.json() == {"detail": "PubMed rejected the search query"}
+
+
 @pytest.mark.parametrize("extra", [{}, {"similar_per_pmid": 0}])
 def test_local_resolution(upstream, extra):
     with TestClient(app) as client:
