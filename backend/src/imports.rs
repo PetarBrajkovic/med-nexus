@@ -88,6 +88,9 @@ pub(crate) async fn retry(
         if job.kind != "pubmed" && job.status != "running" {
             return Err(AppError::BadRequest("expected a PubMed job".into()));
         }
+        if job.status == "interrupted" && job.total == 0 {
+            return Err(AppError::ImportUnresolved);
+        }
         return Err(AppError::JobRunning);
     }
     launch(state.pool.clone(), job_id, retry_documents(state, job_id));
@@ -170,7 +173,11 @@ async fn run(state: AppState, job_id: u64, request: ImportRequest) -> Result<(),
             .filter(|p| !indexed.contains(*p))
             .cloned()
             .collect();
-        counts.skipped += batch.len() - work.len();
+        let skipped = batch.len() - work.len();
+        counts.skipped += skipped;
+        if skipped > 0 && !work.is_empty() {
+            jobs::progress(&state.pool, job_id, &counts).await?;
+        }
         let successes = import_batch(&state, job_id, &work, resolve_ids, &existing).await?;
         counts.indexed += successes;
         counts.failed += work.len() - successes;

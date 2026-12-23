@@ -53,7 +53,8 @@ pub async fn interrupt_running(pool: &MySqlPool) -> Result<u64, sqlx::Error> {
 pub(crate) async fn reopen_pubmed(pool: &MySqlPool, id: u64) -> Result<bool, sqlx::Error> {
     let result = sqlx::query!(
         "UPDATE ingest_jobs SET status = 'running', finished_at = NULL
-        WHERE id = ? AND kind = 'pubmed' AND status <> 'running'",
+        WHERE id = ? AND kind = 'pubmed'
+          AND (status = 'completed' OR (status = 'interrupted' AND total > 0))",
         id
     )
     .execute(pool)

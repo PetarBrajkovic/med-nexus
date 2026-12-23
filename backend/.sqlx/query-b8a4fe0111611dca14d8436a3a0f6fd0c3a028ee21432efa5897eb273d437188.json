@@ -1,0 +1,12 @@
+{
+  "db_name": "MySQL",
+  "query": "UPDATE ingest_jobs SET status = 'running', finished_at = NULL\n        WHERE id = ? AND kind = 'pubmed'\n          AND (status = 'completed' OR (status = 'interrupted' AND total > 0))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "b8a4fe0111611dca14d8436a3a0f6fd0c3a028ee21432efa5897eb273d437188"
+}
