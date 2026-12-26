@@ -24,6 +24,7 @@ class OwnedProcess:
     def __init__(self):
         self.job = win32job.CreateJobObject(None, "")
         self.root = None
+        self.root_pid = None
         self.assigned = False
 
     def start(self, argv, cwd, env):
@@ -42,7 +43,7 @@ class OwnedProcess:
             startup.hStdInput = startup.hStdOutput = startup.hStdError = nul
             command = subprocess.list2cmdline([os.fspath(arg) for arg in argv])
             flags = win32process.CREATE_SUSPENDED | win32process.CREATE_NO_WINDOW
-            self.root, thread, _, _ = win32process.CreateProcess(
+            self.root, thread, self.root_pid, _ = win32process.CreateProcess(
                 None, command, None, None, True, flags, env, str(cwd), startup,
             )
             with closing(thread):

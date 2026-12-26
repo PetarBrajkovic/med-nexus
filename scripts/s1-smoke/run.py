@@ -16,6 +16,7 @@ import httpx
 from playwright.sync_api import TimeoutError as BrowserTimeout, expect, sync_playwright
 import pymysql
 
+from qdrant_relay import QdrantRelay
 from windows_job import OwnedProcess, listeners
 
 
@@ -97,6 +98,7 @@ class Stack:
     def __init__(self, args, work, client):
         self.args, self.work, self.client = args, work, client
         self.processes = []
+        self.qdrant_relay = None
         self.env = {
             k: v for k, v in os.environ.items()
             if not k.upper().startswith(("NCBI_", "QDRANT_", "MYSQL_"))
@@ -117,6 +119,8 @@ class Stack:
         return proc
 
     def clean(self):
+        if self.qdrant_relay is not None:
+            self.qdrant_relay.stop()
         failed = []
         for label, proc in reversed(self.processes):
             try:
@@ -124,6 +128,8 @@ class Stack:
             except Exception as exc:
                 failed.append(f"{label} ({type(exc).__name__})")
         require(not failed, f"Could not confirm termination of {', '.join(failed)}; retained {self.work}")
+        if self.qdrant_relay is not None:
+            self.qdrant_relay.server_close()
         print("Cleanup: owned process jobs drained")
         for attempt in range(20):
             try:
@@ -185,8 +191,9 @@ class Stack:
             QDRANT__SERVICE__HTTP_PORT=str(QDRANT), QDRANT__SERVICE__GRPC_PORT=str(GRPC),
             QDRANT__TELEMETRY_DISABLED="true",
         )
+        self.qdrant_relay = QdrantRelay((HOST, QDRANT), self.qdrant)
         self.ready(self.qdrant, "Qdrant", (QDRANT, GRPC),
-                   lambda: self.client.get(f"http://{HOST}:{QDRANT}/healthz").is_success)
+                   lambda: self.client.get(f"{self.qdrant_relay.url}/healthz").is_success)
 
     def bootstrap_mysql(self):
         with self.database(root=True) as db, db.cursor() as cursor:
@@ -201,7 +208,7 @@ class Stack:
             "Python", ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
              ROOT / "scripts/s1-smoke/start-ai.ps1", AI / ".venv/Scripts/python.exe"],
             cwd=AI, AI_HOST=HOST, AI_PORT=str(PYTHON), LOG_LEVEL="WARNING",
-            QDRANT_URL=f"http://{HOST}:{QDRANT}", QDRANT_COLLECTION="s1_smoke",
+            QDRANT_URL=self.qdrant_relay.url, QDRANT_COLLECTION="s1_smoke",
         )
         self.ready(self.python, "Python", (PYTHON,),
                    lambda: self.client.get(f"{AI_BASE}/health").json()["qdrant"])
@@ -306,15 +313,15 @@ def gold_search(page, question, gold):
 def outage(stack, page, python, question):
     python.stop()
     wait_for_ports_to_close((PYTHON,))
-    status, payload, _ = search(page, question)
-    error = payload.get("error", {})
-    require(status == 502 and error.get("code") == "ai_unavailable", "Expected 502 ai_unavailable")
-    expect(page.get_by_role("alert")).to_contain_text("The AI service is not responding.")
-    expect(page.get_by_role("heading", name="Retrieved evidence")).to_have_count(0)
-    health = stack.client.get(f"{BASE}/api/health").json()
-    require(health == {"status": "ok", "db": True, "ai": False}, "Unexpected Rust health during outage")
-    print("Outage: clean browser error, no evidence, Rust/MySQL healthy")
-    stack.start_python()
+    with cleanup_after(stack.start_python):
+        status, payload, _ = search(page, question)
+        error = payload.get("error", {})
+        require(status == 502 and error.get("code") == "ai_unavailable", "Expected 502 ai_unavailable")
+        expect(page.get_by_role("alert")).to_contain_text("The AI service is not responding.")
+        expect(page.get_by_role("heading", name="Retrieved evidence")).to_have_count(0)
+        health = stack.client.get(f"{BASE}/api/health").json()
+        require(health == {"status": "ok", "db": True, "ai": False}, "Unexpected Rust health during outage")
+        print("Outage: clean browser error, no evidence, Rust/MySQL healthy")
 
 
 def wait_for_interrupted(page, section, job_id, timeout=150):
