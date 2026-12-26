@@ -3,7 +3,7 @@ import { searchEvidence, SearchRequestError, type Evidence } from "./search";
 
 type SearchState =
   | { kind: "idle" | "loading" }
-  | { kind: "results"; evidence: Evidence[] }
+  | { kind: "results"; query: string; evidence: Evidence[] }
   | { kind: "error"; message: string };
 
 function EvidenceItem(props: { evidence: Evidence }) {
@@ -51,7 +51,7 @@ export function SearchPage() {
     setState({ kind: "loading" });
     try {
       const evidence = await searchEvidence(query, controller.signal);
-      if (!controller.signal.aborted) setState({ kind: "results", evidence });
+      if (!controller.signal.aborted) setState({ kind: "results", query, evidence });
     } catch (error) {
       if (controller.signal.aborted) return;
       const message = error instanceof SearchRequestError
@@ -61,10 +61,11 @@ export function SearchPage() {
     }
   }
 
-  const evidence = () => {
+  const results = () => {
     const current = state();
-    return current.kind === "results" ? current.evidence : [];
+    return current.kind === "results" ? current : undefined;
   };
+  const evidence = () => results()?.evidence ?? [];
   const errorMessage = () => {
     const current = state();
     return current.kind === "error" ? current.message : "";
@@ -84,12 +85,15 @@ export function SearchPage() {
         </label>
         <button disabled={state().kind === "loading"}>Search</button>
       </form>
-      <div role="status">{statusMessage(state())}</div>
+      {results() && <p id="submitted-question">Results for: {results()?.query}</p>}
+      <div role="status" aria-describedby={results() ? "submitted-question" : undefined}>
+        {statusMessage(state())}
+      </div>
       <div role="alert">
         {errorMessage() && <p class="error">{errorMessage()}</p>}
       </div>
       {evidence().length > 0 && (
-        <section aria-labelledby="evidence-heading">
+        <section aria-labelledby="evidence-heading" aria-describedby="submitted-question">
           <h2 id="evidence-heading">Retrieved evidence</h2>
           <ol class="evidence-list">
             <For each={evidence()}>{item => <EvidenceItem evidence={item} />}</For>

@@ -111,6 +111,26 @@ it("announces when no matching evidence was found", async () => {
   expect(screen.getByRole("alert").textContent).toBe("");
 });
 
+it.each([
+  ["evidence", [passage], "1 evidence passage found."],
+  ["no matches", [], "No matching evidence was found in the knowledge base."],
+] as const)("labels %s with the submitted question after an in-flight edit", async (_name, results, status) => {
+  let respond!: (response: Response) => void;
+  request.mockReturnValueOnce(new Promise<Response>(resolve => { respond = resolve; }));
+  render(() => <App />);
+  submit("  Original question  ");
+
+  const input = screen.getByRole<HTMLInputElement>("searchbox", { name: "Question" });
+  fireEvent.input(input, { target: { value: "Unsaved draft question" } });
+  respond(Response.json({ results }));
+
+  await screen.findByText(status);
+  expect(screen.getByText("Results for: Original question")).toBeTruthy();
+  expect(screen.queryByText("Results for: Unsaved draft question")).toBeNull();
+  expect(input.value).toBe("Unsaved draft question");
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
 it("removes previous evidence while loading and shows the API message on failure", async () => {
   let respond!: (response: Response) => void;
   request.mockResolvedValueOnce(Response.json({ results: [passage] }))
