@@ -20,8 +20,8 @@ Prerequisites: CPython 3.14, Node 24, Rust/MSVC, MySQL 8.4 native binaries, Edge
 GitHub CLI, `unzip`, and internet access to GitHub, NCBI and (on cache miss)
 Hugging Face. Ollama is not required. Smoke-only Python dependencies are Playwright
 (Edge automation), PyMySQL (disposable database bootstrap and read-only probes),
-pywin32 (Windows Job Objects) and psutil (TCP listener PIDs). Configure a monitored
-`NCBI_EMAIL` privately in Windows User scope; do not echo it, place it in `.env`,
+pywin32 (Windows Job Objects) and psutil (TCP socket ownership). Configure a
+monitored `NCBI_EMAIL` privately in Windows User scope; do not echo it, place it in `.env`,
 or pass it on the command line. Launcher exit code 12 means the setting is
 missing or blank. No NCBI key is needed; the runner does not use one.
 
@@ -67,16 +67,23 @@ port reservation: the runner checks listener PIDs against each service's Windows
 Job Object before probing readiness or passing endpoints to a consumer. MySQL
 bootstrap checks `@@datadir` again on the very connection that will change accounts
 and create the schema. Qdrant runs in the disposable directory with a fresh
-collection. Rust runs outside the worktree so it cannot pick up a project `.env`.
+collection. Python receives only the URL of an exclusive, ephemeral loopback
+relay, not the native Qdrant port. On each new upstream TCP connection the
+relay checks the exact server-side socket against the original Qdrant executable
+in its Windows Job Object before forwarding any bytes. Missing or mismatched
+ownership closes the connection; even a replacement that accepts the handshake
+receives no HTTP request. The same relay stays bound across Python restarts.
+Rust runs outside the worktree so it cannot pick up a project `.env`.
 The PowerShell launcher reads the User setting into the Python launch environment
 only; service output is discarded. Do not enable raw request traces or paste
 unsanitized logs. No fixtures, route intercepts, scripted upstream responses or
 user stores are used by the acceptance run. The public model cache may be reused.
 
 Exit zero means full automated acceptance passed. The runner closes its Edge
-session and drains each service's Windows Job Object, even when its launcher has
-already exited. It removes disposable stores only after confirming all jobs
-are empty. Cleanup failures are reported separately from any original failure.
+session, stops relay forwarding and drains each service's Windows Job Object,
+even when its launcher has already exited. It releases the relay port and removes
+disposable stores only after confirming all jobs are empty. Cleanup failures are
+reported separately from any original failure.
 If termination cannot be confirmed, the runner reports the retained directory;
 verify its processes are gone before removing it. Kill-on-close is a fallback
 for abrupt runner exit, not a guarantee that stores were removed. Do not free
@@ -101,7 +108,8 @@ block is separate; remove it after the demo if desired.
   bypassing the challenge.
 - When test Python stops, the same search should show a clean `502` with no
   evidence while Rust and MySQL stay reachable. The smoke restarts Python for
-  the next test.
+  the next test even if an outage assertion fails. The outage still fails the
+  smoke; recovery is checked separately if Python comes back.
 - The recovery check imports 20 unused PQA-L PMIDs without expansion. While
   Edge shows the running job, a read-only query of the disposable database waits
   until all 20 rows are linked and at least one is pending. The runner then kills
@@ -143,13 +151,21 @@ After setup, with the acceptance runner stopped, run:
 ai-service/.venv/Scripts/python.exe -u scripts/s1-smoke/test_safety.py -v
 ```
 
-All five checks passed. They use temporary stores, an ephemeral listener and a
-separate Edge session. Set `S1_TEST_MYSQL_BIN` if MySQL is installed elsewhere.
+All eight checks passed with an isolated CPython 3.14 venv. They use temporary
+stores, ephemeral listeners and a separate Edge session, without PubMed calls.
+Set `S1_TEST_MYSQL_BIN` if MySQL is installed elsewhere.
 
 - A foreign listener was rejected without probing it and was still reachable
   after stopping the owned test job. A wrong `@@datadir` against a real disposable
   MySQL rejected bootstrap; blank-root login still worked and neither schema nor
   user existed.
+- The relay forwarded data to an owned loopback server and rejected a competing
+  bind to the relay port. A replacement on the native upstream port accepted
+  TCP connections but received zero bytes, both while the original process was
+  still alive without its listener and after it exited.
+- An injected wrong outage response still restarted Python and ran the recovery
+  check without turning the outage into a pass. When restart also failed, the
+  original assertion survived and the restart error was reported separately.
 - A descendant listened after its launcher exited. An injected termination
   failure preserved both the original failure and the directory while the child
   was live. Real termination then drained the job and cleared the listener.

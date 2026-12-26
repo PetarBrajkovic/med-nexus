@@ -44,6 +44,90 @@ class SafetyTests(unittest.TestCase):
             with socket.create_connection((run.HOST, port), timeout=2):
                 pass
 
+    def test_qdrant_relay_blocks_replacement_after_readiness(self):
+        stack = self.stack()
+        worker = (
+            "import socket, time; from pathlib import Path; "
+            "s=socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); "
+            "Path('port.tmp').write_text(str(s.getsockname()[1])); Path('port.tmp').replace('port'); "
+            "c,_=s.accept(); c.sendall(c.recv(4096)); c.recv(1); s.close(); c.close(); time.sleep(60)"
+        )
+        python = Path(sys.base_prefix) / "python.exe"
+        owned = stack.start("test Qdrant", [python, "-c", worker])
+        port_file = stack.work / "port"
+        deadline = monotonic() + 5
+        while not port_file.exists() and monotonic() < deadline:
+            sleep(0.05)
+        upstream = (run.HOST, int(port_file.read_text()))
+        relay = stack.qdrant_relay = run.QdrantRelay(upstream, owned)
+        stack.ready(owned, "test Qdrant", (upstream[1],), lambda: True)
+        with socket.create_connection(relay.server_address, timeout=3) as client:
+            client.sendall(b"x")
+            self.assertEqual(client.recv(1), b"x")
+            client.shutdown(socket.SHUT_WR)
+            self.assertEqual(client.recv(1), b"")
+        with socket.socket() as competing_relay:
+            competing_relay.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with self.assertRaises(OSError):
+                competing_relay.bind(relay.server_address)
+        with socket.socket() as replacement:
+            replacement.bind(upstream)
+            replacement.listen()
+            replacement.settimeout(3)
+            for exited in (False, True):
+                with self.subTest(exited=exited):
+                    if exited:
+                        owned.stop()
+                    self.assertEqual(owned.poll() is not None, exited)
+                    with socket.create_connection(relay.server_address, timeout=3) as client:
+                        client.sendall(b"PUT /collections/s1_smoke HTTP/1.1\r\n\r\n")
+                        peer, _ = replacement.accept()
+                        with peer:
+                            peer.settimeout(3)
+                            self.assertEqual(peer.recv(4096), b"")
+
+    def test_failed_outage_restores_python_before_recovery(self):
+        stack = Mock()
+        stack.start_rust.return_value = rust = Mock()
+        initial_python, new_python = Mock(), Mock()
+        stack.python = initial_python
+
+        def restart():
+            stack.python = new_python
+
+        def check_running():
+            if stack.python is initial_python:
+                initial_python.stop.assert_not_called()
+
+        def recover(live_stack, page, process, candidates):
+            stack.start_python.assert_called_once()
+            self.assertIs(live_stack.python, new_python)
+            self.assertIs(process, rust)
+
+        stack.start_python.side_effect = restart
+        stack.check_running.side_effect = check_running
+        data = {"1": {"QUESTION": "test"}}
+        with (patch.object(run, "submit", side_effect=run.SmokeFailure("test skips initial import")),
+              patch.object(run, "upstream_probe"), patch.object(run, "wait_for_ports_to_close"),
+              patch.object(run, "search", return_value=(200, {}, 0)),
+              patch.object(run, "recovery", side_effect=recover) as recovery,
+              patch("builtins.print") as report):
+            with self.assertRaisesRegex(run.SmokeFailure, r"Acceptance incomplete: .*Python outage$"):
+                run.checks(stack, Mock(), data, initial_python)
+            initial_python.stop.assert_called_once()
+            recovery.assert_called_once()
+            report.assert_any_call("FAIL Python outage: Expected 502 ai_unavailable")
+
+    def test_failed_python_restore_does_not_mask_outage_failure(self):
+        stack = Mock()
+        stack.start_python.side_effect = TimeoutError
+        with (patch.object(run, "wait_for_ports_to_close"),
+              patch.object(run, "search", return_value=(200, {}, 0)), patch("builtins.print") as report):
+            with self.assertRaisesRegex(run.SmokeFailure, "Expected 502 ai_unavailable"):
+                run.outage(stack, Mock(), Mock(), "test")
+            stack.start_python.assert_called_once()
+            report.assert_any_call("FAIL cleanup (original failure preserved): TimeoutError")
+
     def test_datadir_mismatch_cannot_bootstrap_other_mysql(self):
         if not (MYSQL_BIN / "mysqld.exe").is_file():
             self.fail("Set S1_TEST_MYSQL_BIN to the MySQL 8.4 binary directory")
