@@ -14,19 +14,25 @@ frontend defect #65 is a separate assignment. S1 is not complete.
    `frontend/src/ImportPage.tsx` during a running-to-interrupted poll. Direct
    API retry is diagnostic only. The smoke exits nonzero on missing UI steps.
 
-## Integration rerun
+## Review correction and integration rerun
+
+`49c4292b5e9c06d7dbd9d6aa1059c6fd4cb2057f` verifies listener ownership with
+Windows Job Objects, checks the MySQL data directory before writes and retains
+stores if termination is uncertain. The restart check can resume failed polls.
+The root README links the setup with pinned PQA-L data. All five safety tests
+passed (`ai-service/.venv/Scripts/python scripts/s1-smoke/test_safety.py`).
 
 Fresh Python environment and pip check, locked Rust build, 29 frontend tests,
 typecheck and production build passed. See the runbook for worker suite scope.
 No changes to service code; Rust integration tests were not run. Headed live
 smoke exited 1. Test processes stopped and temporary stores were removed.
 
-- Twenty PQA-L seeds plus one related article each: 40 indexed in 9.54 s;
+- Twenty PQA-L seeds plus one related article each: 40 indexed in 9.55 s;
   repeat skipped all 40 in 3.43 s. First reranked search with cached weights
-  took 5.70 s (60 s deadline), gold PMID 21645374 first of eight.
+  took 5.65 s (60 s deadline), gold PMID 21645374 first of eight.
 - The correct PubMed URL returned HTTP 200 but a challenge instead of article
   content. Verify the PMID and title via the evidence link in normal Edge.
 - Python outage: clean 502 in 2.06 s; Rust and MySQL stayed healthy.
-- Restart with 20 pending: browser showed interrupted after 3.19 s but no
-  Retry. API retry finished all 20 in 2.23 s. Fix #65 and rerun the smoke
+- Restart with 20 pending: browser showed interrupted after 3.06 s but no
+  Retry. API retry finished all 20 in 2.22 s. Fix #65 and rerun the smoke
   before claiming browser recovery or closing #54.
