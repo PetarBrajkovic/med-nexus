@@ -1,4 +1,5 @@
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -7,7 +8,7 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
-import subprocess
+import sys
 import tempfile
 from time import monotonic, sleep
 
@@ -15,11 +16,15 @@ import httpx
 from playwright.sync_api import TimeoutError as BrowserTimeout, expect, sync_playwright
 import pymysql
 
+from windows_job import OwnedProcess, listeners
+
 
 ROOT = Path(__file__).resolve().parents[2]
 AI = ROOT / "ai-service"
 HOST = "127.0.0.1"
 MYSQL, QDRANT, GRPC, PYTHON, RUST = 13306, 16633, 16634, 18106, 13106
+PORTS = (MYSQL, QDRANT, GRPC, PYTHON, RUST)
+PQA_L_SHA256 = "8b3276be8942ebbd77f3ddcda12c1749bf0e490045a736fd8438ee40cf37a41d"
 BASE = f"http://{HOST}:{RUST}"
 AI_BASE = f"http://{HOST}:{PYTHON}"
 JOB_FIELDS = ("id", "status", "total", "indexed", "failed", "skipped")
@@ -35,7 +40,8 @@ def require(condition, message):
 
 
 def verify_ports():
-    for port in (MYSQL, QDRANT, GRPC, PYTHON, RUST):
+    require(not listeners(PORTS), "A smoke port already has a TCP listener")
+    for port in PORTS:
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             try:
@@ -45,72 +51,99 @@ def verify_ports():
     print("Preflight: all five native ports available")
 
 
+def owned_listeners(proc, ports):
+    found = set()
+    for conn in listeners(ports):
+        port = conn.laddr.port
+        require(conn.laddr.ip == HOST and proc.owns(conn.pid),
+                f"Unexpected listener on smoke port {port}; refusing to use it")
+        found.add(port)
+    return found == set(ports)
+
+
+def wait_for_ports_to_close(ports):
+    deadline = monotonic() + 6
+    while listeners(ports):
+        require(monotonic() < deadline, "A smoke port still has a listener; no unowned process was stopped")
+        sleep(0.1)
+
+
+@contextmanager
+def cleanup_after(action):
+    try:
+        yield
+    finally:
+        original = sys.exception()
+        try:
+            action()
+        except Exception as exc:
+            if original is None:
+                raise
+            detail = str(exc) if isinstance(exc, SmokeFailure) else type(exc).__name__
+            print(f"FAIL cleanup (original failure preserved): {detail}")
+
+
+def load_dataset(path):
+    dataset = path.read_bytes()
+    digest = hashlib.sha256(dataset).hexdigest()
+    require(digest == PQA_L_SHA256, "PQA-L SHA-256 does not match the pinned dataset")
+    data = json.loads(dataset)
+    require(len(data) == 1000 and list(data)[0] == "21645374", "Expected official PubMedQA PQA-L")
+    print(f"PQA-L SHA-256: {digest}")
+    return data
+
+
 class Stack:
     def __init__(self, args, work, client):
         self.args, self.work, self.client = args, work, client
         self.processes = []
         self.env = {
             k: v for k, v in os.environ.items()
-            if not k.upper().startswith(("NCBI_", "QDRANT__", "MYSQL_"))
+            if not k.upper().startswith(("NCBI_", "QDRANT_", "MYSQL_"))
         }
         self.password = secrets.token_hex(24)
+        self.datadir = work / "mysql"
         self.mysql = [
-            args.mysql_bin / "mysqld.exe", "--no-defaults", f"--datadir={work / 'mysql'}",
+            args.mysql_bin / "mysqld.exe", "--no-defaults", f"--datadir={self.datadir}",
             f"--port={MYSQL}", f"--bind-address={HOST}", "--mysqlx=OFF",
             "--local-infile=OFF", "--secure-file-priv=NULL", "--skip-log-bin",
             "--general-log=OFF", "--slow-query-log=OFF",
         ]
 
-    def command(self, argv, label, **kwargs):
-        result = subprocess.run(
-            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env=self.env, cwd=self.work, timeout=120, **kwargs,
-        )
-        require(result.returncode == 0, f"{label} exited {result.returncode}")
-
-    def start(self, argv, cwd=None, **settings):
-        proc = subprocess.Popen(
-            argv, cwd=cwd or self.work, env=self.env | settings,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        self.processes.append(proc)
+    def start(self, label, argv, cwd=None, **settings):
+        proc = OwnedProcess()
+        self.processes.append((label, proc))
+        proc.start(argv, cwd or self.work, self.env | settings)
         return proc
 
-    def stop(self, proc, tree=False):
-        if proc.poll() is None:
-            if tree:
-                self.command(["taskkill.exe", "/F", "/T", "/PID", str(proc.pid)], "Stop Python")
-            else:
-                proc.terminate()
-            proc.wait(timeout=15)
-
-    def close(self):
-        failed = False
-        kept = []
-        for proc in reversed(self.processes):
+    def clean(self):
+        failed = []
+        for label, proc in reversed(self.processes):
             try:
-                self.stop(proc, tree=True)
-            except Exception:
-                failed = True
-                kept.append(proc.pid)
-        require(not failed, f"Cleanup failed; check owned root PIDs {kept}")
-        for port in (MYSQL, QDRANT, GRPC, PYTHON, RUST):
-            for attempt in range(30):
-                with socket.socket() as sock:
-                    sock.settimeout(0.5)
-                    if sock.connect_ex((HOST, port)) != 0:
-                        break
-                sleep(0.2)
-            else:
-                raise SmokeFailure(f"Listener remains on port {port}")
-        print("Cleanup: owned processes stopped; no smoke ports listening")
+                proc.close()
+            except Exception as exc:
+                failed.append(f"{label} ({type(exc).__name__})")
+        require(not failed, f"Could not confirm termination of {', '.join(failed)}; retained {self.work}")
+        print("Cleanup: owned process jobs drained")
+        for attempt in range(20):
+            try:
+                shutil.rmtree(self.work)
+                break
+            except OSError:
+                if attempt == 19:
+                    raise SmokeFailure(f"Could not remove owned temporary directory {self.work}") from None
+                sleep(0.5)
+        print("Cleanup: temporary stores removed")
+        wait_for_ports_to_close(PORTS)
+        print("Cleanup: no smoke ports listening")
 
-    def ready(self, proc, label, check, timeout=30):
+    def ready(self, proc, label, ports, check, timeout=30):
         started = monotonic()
         while monotonic() - started < timeout:
-            require(proc.poll() is None, f"{label} exited {proc.returncode} before readiness")
+            code = proc.poll()
+            require(code is None, f"{label} exited {code} before readiness")
             try:
-                if check():
+                if owned_listeners(proc, ports) and check():
                     print(f"{label} ready in {monotonic() - started:.2f}s")
                     return
             except (OSError, httpx.HTTPError, pymysql.Error):
@@ -118,54 +151,81 @@ class Stack:
             sleep(0.15)
         raise SmokeFailure(f"{label} readiness timed out")
 
+    @contextmanager
     def database(self, root=False):
-        return pymysql.connect(
+        with pymysql.connect(
             host=HOST, port=MYSQL, user="root" if root else "s1_smoke",
             password="" if root else self.password, database=None if root else "smoke",
-            autocommit=True, connect_timeout=1, read_timeout=2,
-        )
+            autocommit=True, connect_timeout=1, read_timeout=2, write_timeout=2,
+        ) as db:
+            with db.cursor() as cursor:
+                cursor.execute("SELECT @@datadir")
+                (directory,) = cursor.fetchone()
+                require(Path(directory).resolve() == self.datadir.resolve(),
+                        "MySQL @@datadir is not the disposable directory; refusing to use it")
+            yield db
 
     def start_stores(self):
         started = monotonic()
-        self.command(self.mysql + ["--initialize-insecure"], "Initialize isolated MySQL")
+        init = self.start("MySQL initialization", self.mysql + ["--initialize-insecure"])
+        code = init.wait(120)
+        require(code == 0, f"Initialize isolated MySQL exited {code}")
         print(f"MySQL initialization: {monotonic() - started:.2f}s")
-        mysql = self.start(self.mysql + ["--console"])
+        self.mysql_server = self.start("MySQL", self.mysql + ["--console"])
 
         def root_ready():
             with self.database(root=True):
                 return True
 
-        self.ready(mysql, "MySQL", root_ready)
+        self.ready(self.mysql_server, "MySQL", (MYSQL,), root_ready)
+        require(owned_listeners(self.mysql_server, (MYSQL,)), "Owned MySQL listener disappeared")
+        self.bootstrap_mysql()
+        self.qdrant = self.start(
+            "Qdrant", [self.args.qdrant], QDRANT__SERVICE__HOST=HOST,
+            QDRANT__SERVICE__HTTP_PORT=str(QDRANT), QDRANT__SERVICE__GRPC_PORT=str(GRPC),
+            QDRANT__TELEMETRY_DISABLED="true",
+        )
+        self.ready(self.qdrant, "Qdrant", (QDRANT, GRPC),
+                   lambda: self.client.get(f"http://{HOST}:{QDRANT}/healthz").is_success)
+
+    def bootstrap_mysql(self):
         with self.database(root=True) as db, db.cursor() as cursor:
             cursor.execute("ALTER USER 'root'@'localhost' IDENTIFIED BY %s", (secrets.token_hex(24),))
             cursor.execute("CREATE DATABASE smoke")
             cursor.execute("CREATE USER 's1_smoke'@'localhost' IDENTIFIED BY %s", (self.password,))
             cursor.execute("GRANT ALL PRIVILEGES ON smoke.* TO 's1_smoke'@'localhost'")
-        qdrant = self.start(
-            [self.args.qdrant], QDRANT__SERVICE__HOST=HOST,
-            QDRANT__SERVICE__HTTP_PORT=str(QDRANT), QDRANT__SERVICE__GRPC_PORT=str(GRPC),
-            QDRANT__TELEMETRY_DISABLED="true",
-        )
-        self.ready(qdrant, "Qdrant", lambda: self.client.get(f"http://{HOST}:{QDRANT}/healthz").is_success)
 
     def start_python(self):
-        proc = self.start(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+        require(owned_listeners(self.qdrant, (QDRANT, GRPC)), "Owned Qdrant listeners disappeared")
+        self.python = self.start(
+            "Python", ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
              ROOT / "scripts/s1-smoke/start-ai.ps1", AI / ".venv/Scripts/python.exe"],
             cwd=AI, AI_HOST=HOST, AI_PORT=str(PYTHON), LOG_LEVEL="WARNING",
             QDRANT_URL=f"http://{HOST}:{QDRANT}", QDRANT_COLLECTION="s1_smoke",
         )
-        self.ready(proc, "Python", lambda: self.client.get(f"{AI_BASE}/health").json()["qdrant"])
-        return proc
+        self.ready(self.python, "Python", (PYTHON,),
+                   lambda: self.client.get(f"{AI_BASE}/health").json()["qdrant"])
+        return self.python
+
+    def check_dependencies(self):
+        for proc, label, ports in ((self.mysql_server, "MySQL", (MYSQL,)),
+                                   (self.qdrant, "Qdrant", (QDRANT, GRPC)),
+                                   (self.python, "Python", (PYTHON,))):
+            require(owned_listeners(proc, ports), f"Owned {label} listeners disappeared")
+
+    def check_running(self):
+        self.check_dependencies()
+        require(owned_listeners(self.rust, (RUST,)), "Owned Rust listener disappeared")
 
     def start_rust(self):
-        proc = self.start(
-            [self.args.backend], DATABASE_URL=f"mysql://s1_smoke:{self.password}@{HOST}:{MYSQL}/smoke",
+        self.check_dependencies()
+        self.rust = self.start(
+            "Rust", [self.args.backend], DATABASE_URL=f"mysql://s1_smoke:{self.password}@{HOST}:{MYSQL}/smoke",
             BIND_ADDR=f"{HOST}:{RUST}", STATIC_DIR=str(ROOT / "frontend/dist"), PYTHON_URL=AI_BASE,
         )
-        self.ready(proc, "Rust", lambda: self.client.get(f"{BASE}/api/health").json()["db"])
+        self.ready(self.rust, "Rust", (RUST,), lambda: self.client.get(f"{BASE}/api/health").json()["db"])
         require(self.client.get(f"{BASE}/api/health").json()["ai"], "Rust cannot reach Python")
-        return proc
+        return self.rust
 
 
 def submit(page, pmids, similar):
@@ -244,7 +304,8 @@ def gold_search(page, question, gold):
 
 
 def outage(stack, page, python, question):
-    stack.stop(python, tree=True)
+    python.stop()
+    wait_for_ports_to_close((PYTHON,))
     status, payload, _ = search(page, question)
     error = payload.get("error", {})
     require(status == 502 and error.get("code") == "ai_unavailable", "Expected 502 ai_unavailable")
@@ -254,6 +315,21 @@ def outage(stack, page, python, question):
     require(health == {"status": "ok", "db": True, "ai": False}, "Unexpected Rust health during outage")
     print("Outage: clean browser error, no evidence, Rust/MySQL healthy")
     stack.start_python()
+
+
+def wait_for_interrupted(page, section, job_id, timeout=150):
+    interrupted = section.get_by_role("heading", name=f"Job {job_id}: interrupted", exact=True)
+    check = page.get_by_role("button", name="Check status", exact=True)
+    deadline = monotonic() + timeout
+    while not interrupted.is_visible():
+        remaining = deadline - monotonic()
+        require(remaining > 0, "Timed out waiting for interrupted job or resumed status poll")
+        if check.is_visible():
+            check.click(timeout=min(5, remaining) * 1000)
+            print(f"Resumed browser status poll for job {job_id}")
+        else:
+            sleep(min(0.1, remaining))
+    return check
 
 
 def recovery(stack, page, rust, candidates):
@@ -273,17 +349,16 @@ def recovery(stack, page, rust, candidates):
             status, linked, pending = cursor.fetchone()
             require(status == "running", f"Recovery job ended before kill: {status}, linked={linked}")
             if linked == len(pmids) and pending:
-                stack.stop(rust)
+                rust.stop()
                 print(f"Killed owned Rust at {monotonic() - started:.2f}s: running, linked={linked}, pending={pending}")
                 break
             sleep(0.05)
         else:
             raise SmokeFailure("Did not catch a running job with all rows linked and at least one pending")
     stack.start_rust()
-    check = page.get_by_role("button", name="Check status")
-    if check.is_visible():
-        check.click()
+    stack.check_running()
     section = page.get_by_role("region", name="Ingest job")
+    check = wait_for_interrupted(page, section, job_id)
     interrupted = job(section, stack.client, job_id, started, "interrupted")
     require(interrupted["status"] == "interrupted", "Restart did not preserve the interrupted job")
     retry_button = page.get_by_role("button", name="Retry", exact=True)
@@ -323,6 +398,7 @@ def checks(stack, page, data, python):
 
     def step(label, action):
         try:
+            stack.check_running()
             return action()
         except SmokeFailure as exc:
             print(f"FAIL {label}: {exc}")
@@ -361,7 +437,7 @@ def checks(stack, page, data, python):
         step("cold gold search and link", lambda: gold_search(page, question, gold))
     else:
         print("SKIP repeat and cold gold search/link: initial expanded import failed")
-        upstream_probe(stack.client, pmids)
+        step("upstream diagnostic", lambda: upstream_probe(stack.client, pmids))
     step("Python outage", lambda: outage(stack, page, python, question))
     step("restart and retry", lambda: recovery(stack, page, rust, list(data)[20:]))
     require(not failures, "Acceptance incomplete: " + ", ".join(failures))
@@ -390,35 +466,17 @@ def main():
     args = parser.parse_args()
     verify_ports()
     require((ROOT / "frontend/dist/index.html").is_file(), "Build the frontend first")
-    dataset = args.dataset.read_bytes()
-    data = json.loads(dataset)
-    require(len(data) == 1000 and list(data)[0] == "21645374", "Expected official PubMedQA PQA-L")
-    print(f"PQA-L SHA-256: {hashlib.sha256(dataset).hexdigest()}")
-    temp = Path(tempfile.mkdtemp(prefix="mednexus-s1-"))
-    try:
-        with httpx.Client(trust_env=False, timeout=4) as client:
-            stack = Stack(args, temp, client)
-            try:
-                stack.start_stores()
-                python = stack.start_python()
-                with sync_playwright() as playwright:
-                    browser = playwright.chromium.launch(channel="msedge", headless=not args.headed)
-                    try:
-                        checks(stack, browser.new_page(), data, python)
-                    finally:
-                        browser.close()
-            finally:
-                stack.close()
-    finally:
-        for attempt in range(20):
-            try:
-                shutil.rmtree(temp)
-                print("Cleanup: temporary stores removed")
-                break
-            except PermissionError:
-                if attempt == 19:
-                    raise SmokeFailure(f"Could not remove owned temporary directory {temp.name}") from None
-                sleep(0.5)
+    data = load_dataset(args.dataset)
+    with httpx.Client(trust_env=False, timeout=4) as client:
+        temp = Path(tempfile.mkdtemp(prefix="mednexus-s1-"))
+        stack = Stack(args, temp, client)
+        with cleanup_after(stack.clean):
+            stack.start_stores()
+            python = stack.start_python()
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel="msedge", headless=not args.headed)
+                with cleanup_after(browser.close):
+                    checks(stack, browser.new_page(), data, python)
 
 
 if __name__ == "__main__":
