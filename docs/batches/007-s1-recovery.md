@@ -17,7 +17,7 @@ interactive verification of the external article. No S2 work.
    on every new connection before forwarding bytes. This costs a Windows TCP
    table lookup but protects against listener replacement during the smoke.
    `test_safety.py` exercises the replacement and failure paths.
-3. Run the [root README block](../../README.md#disposable-s1-browser-check)
+3. Run the [browser check](../s1-smoke.md#run-on-windows)
    on Windows. Watch job 3 go from running to interrupted to completed via
    **Retry** in production Edge. See [timings and safety checks](../s1-smoke.md).
 
