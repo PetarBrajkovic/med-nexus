@@ -1,64 +1,13 @@
 # S1 native browser smoke test (#54)
 
-**Checkpoint incomplete.** At product base `2a2a41cc25306576182b5252860cb493cb558582`,
-the live browser ran the expanded PubMed import, all-skipped repeat, cold gold
-retrieval, Python outage and Rust restart. PubMed did not render the linked
-article in the browser, and the interrupted job did not offer **Retry** ([#65](https://github.com/PetarBrajkovic/med-nexus/issues/65)).
-A direct call to Rust confirmed backend recovery; it did not pass browser retry.
+**Checkpoint incomplete.** [Batch 007](batches/007-s1-recovery.md) verified
+browser retry after restart. The outstanding check is the public PubMed page:
+Edge reached the correct URL but received a challenge instead of the article.
 
 ## Run on Windows
 
-Use a clean worktree and Windows Git Bash. The root README links this runbook,
-which is the disposable setup entry point. The [Python](../ai-service/README.md),
-[Rust](../backend/README.md) and [frontend](../frontend/README.md) READMEs alone
-still do not cover isolated native startup. If “only the READMEs” means the
-README bodies without linked instructions, that criterion is not met; the
-README-linked procedure below needs no out-of-band setup notes. Do **not** use the
-backend README's normal database or create `backend/.env` for this smoke.
-
-Prerequisites: CPython 3.14, Node 24, Rust/MSVC, MySQL 8.4 native binaries, Edge,
-GitHub CLI, `unzip`, and internet access to GitHub, NCBI and (on cache miss)
-Hugging Face. Ollama is not required. Smoke-only Python dependencies are Playwright
-(Edge automation), PyMySQL (disposable database bootstrap and read-only probes),
-pywin32 (Windows Job Objects) and psutil (TCP socket ownership). Configure a
-monitored `NCBI_EMAIL` privately in Windows User scope; do not echo it, place it in `.env`,
-or pass it on the command line. Launcher exit code 12 means the setting is
-missing or blank. No NCBI key is needed; the runner does not use one.
-
-From the repo root, run this as one block: a failed setup command exits the
-subshell before the smoke can pick up stale build or download artifacts. Adjust
-the MySQL binary path if needed.
-
-```bash
-(
-  set -euo pipefail
-  scratch=$(mktemp -d)
-  printf 'Download and Rust build scratch: %s\n' "$scratch"
-  rust_target=$(cygpath -am "$scratch/rust-target")
-  (cd frontend && npm ci && npm test && npm run build)
-  (cd backend && SQLX_OFFLINE=true cargo build --locked --target-dir "$rust_target")
-  (cd ai-service && py -3.14 -m venv .venv)
-  pyexe=ai-service/.venv/Scripts/python.exe
-  "$pyexe" -m pip install --only-binary=:all: -r ai-service/requirements.txt \
-    playwright==1.66.1 PyMySQL==1.2.4 pywin32==312 psutil==7.2.2
-  "$pyexe" -m pip check
-
-  gh release download v1.20.0 -R qdrant/qdrant \
-    -p qdrant-x86_64-pc-windows-msvc.zip -D "$scratch"
-  unzip -q "$scratch/qdrant-x86_64-pc-windows-msvc.zip" -d "$scratch"
-  pqa_revision=1f00b98d5cc626844bf8c4ca513b6e62c40071ec
-  gh api -H 'Accept: application/vnd.github.raw+json' \
-    "repos/pubmedqa/pubmedqa/contents/data/ori_pqal.json?ref=$pqa_revision" \
-    > "$scratch/pqa-l.json"
-  qdrant=$(cygpath -am "$scratch/qdrant.exe")
-  dataset=$(cygpath -am "$scratch/pqa-l.json")
-
-  "$pyexe" -u scripts/s1-smoke/run.py --headed \
-    --mysql-bin 'C:/Program Files/MySQL/MySQL Server 8.4/bin' \
-    --qdrant "$qdrant" --backend "$rust_target/debug/backend.exe" \
-    --dataset "$dataset"
-)
-```
+Run the [disposable setup in the root README](../README.md#disposable-s1-browser-check).
+It contains the complete setup and launch block; do not use an existing database.
 
 The runner checks the pinned PQA-L digest before starting any service. It refuses
 to use busy ports `13306` (MySQL), `16633`/`16634` (Qdrant HTTP/gRPC), `18106`
@@ -126,21 +75,21 @@ block is separate; remove it after the demo if desired.
 Windows native MySQL 8.4.11, Qdrant 1.20.0, CPython 3.14, Rust 1.100.0,
 Node 24.19.0 and headed Edge 159.0.4402.78. Official PQA-L: 1,000 records;
 file SHA-256 `8b3276be8942ebbd77f3ddcda12c1749bf0e490045a736fd8438ee40cf37a41d`.
-Timings below are from the corrected runbook block (exit 1); job times include the page's three-second
+Timings below are from the Batch 007 integration run (exit 1); job times include the page's three-second
 poll cadence. No model downloads were included. Cold means the first reranked
 search in that Python process: indexing had loaded the embedding models, but not
 prewarmed the reranker. Rust's search deadline is 60 s.
 
 | Check | Live evidence | Outcome |
 | --- | --- | --- |
-| Clean native startup | MySQL init 1.80 s; readiness MySQL 0.46 s, Qdrant 0.17 s, Python 2.70 s, Rust 1.19 s; Rust served production SPA | Pass (runner supplements READMEs) |
-| Expanded import | Job 1, browser POST `202`; `completed` in 9.53 s; 40 indexed, 0 failed, 0 skipped. MySQL verified all 20 seeds plus 20 related PMIDs | Pass |
-| Repeat same request | Job 2, browser POST `202`; `completed` in 3.41 s; 40 skipped, 0 indexed, 0 failed | Pass |
-| Cold gold search | Browser `200` in 3.77 s and gold `21645374` visible at rank 1 of 8 | Pass for retrieval |
+| Clean native startup | MySQL init 1.85 s; readiness MySQL 0.62 s, Qdrant 0.18 s, Python 2.73 s, Rust 1.18 s; Rust served production SPA | Pass |
+| Expanded import | Job 1, browser POST `202`; `completed` in 9.50 s; 40 indexed, 0 failed, 0 skipped. MySQL verified all 20 seeds plus 20 related PMIDs | Pass |
+| Repeat same request | Job 2, browser POST `202`; `completed` in 3.42 s; 40 skipped, 0 indexed, 0 failed | Pass |
+| Cold gold search | Browser `200` in 5.64 s and gold `21645374` visible at rank 1 of 8 | Pass for retrieval |
 | Working link | Canonical href and browser navigation correct; headed Edge got `200` with challenge markers, no article ID or title rendered in 15 s | Not verified (external) |
 | Stop test Python | Browser `502 ai_unavailable` in 2.08 s; clean error/no evidence; Rust health `db: true, ai: false` | Pass |
-| Restart test Rust mid-import | Job 3 `running` at kill (0.80 s; 20 linked, 20 pending); same browser job `interrupted` 3.05 s after submit | Pass for interruption |
-| Retry after restart | No **Retry** button. Diagnostic Rust POST `/api/imports/3/retry` returned `202`; same job `completed` in 1.62 s with 20 indexed, 0 failed | Browser blocked; backend confirmed |
+| Restart test Rust mid-import | Job 3 `running` at kill (0.60 s; 20 linked, 20 pending); same browser job `interrupted` 3.11 s after submit | Pass for interruption |
+| Retry after restart | Browser **Retry** posted to `/api/imports/3/retry` and got `202`; job 3 `completed` in 3.38 s with 20 indexed, 0 failed | Pass |
 | Cleanup | All owned process jobs drained; temporary stores removed; no smoke ports listening after acceptance failure | Pass |
 
 ### Runner safety checks
@@ -173,37 +122,19 @@ Set `S1_TEST_MYSQL_BIN` if MySQL is installed elsewhere.
   record count. Separately, injecting a failing `npm ci` into the runbook block
   exited with that failure and never reached Cargo, GitHub or the runner.
 - The status wait timed out when neither signal appeared and resumed when a
-  delayed **Check status** button appeared. In a separate live diagnostic with a
+  delayed **Check status** button appeared. In a Batch 006 live diagnostic with a
   four-second delay before restarting Rust, Edge resumed the failed poll for the
   same job and showed `interrupted` in 7.04 s. Browser retry was still blocked by
   #65; the diagnostic API retry was not an acceptance pass.
-
-### Product defect (report separately)
-
-The production import page updates its heading from `Job 3: running` to
-`Job 3: interrupted` and shows `Total 20`, but renders neither **Retry** nor the
-zero-total warning. **Check status** was also absent after the successful status
-poll. Reproduced in repeated clean runs. The same job accepts and completes an
-API retry, so this is not an unresolved expansion or a backend retry rejection.
-The restart transition in `frontend/src/ImportPage.tsx` is the place to
-investigate. The existing component retry test starts with an already-interrupted
-response; it does not assert that **Retry** appears after `running → interrupted`.
-No product code was changed.
 
 ### Limitations and remaining checks
 
 - Reverify the public link from a browser/network that renders the article; the
   external response is not evidence of a broken MedNexus href. E-utilities
   import success does not prove browser access to the public article page.
-- After a frontend fix, rerun with the production bundle and demonstrate the
-  same restarted job finishing through **Retry** in Edge. The restart check
+- The restart check
   covers jobs with linked rows, not a crash before rows are persisted, or an
   unresolved expansion (`total = 0`). Killing a real worker is timing-sensitive;
   missing the pending window is a failed smoke, not evidence of bad recovery.
-- `npm test`: 29 passed; frontend typecheck/build, locked Rust build and
-  `cargo fmt --check`, and Python `pip check` passed. The correction did not rerun
-  Python or Rust integration suites; the earlier Python suite passed 62 checks
-  with 6 Qdrant-marked checks skipped. This browser smoke used real Qdrant.
-  Ollama, cold model downloads, broader retrieval quality and stale evidence
-  during an outage without reloading were not tested.
-- The parent owns the issue report, branch integration and any GitHub writes.
+- The run does not measure cold downloads, broad retrieval quality or stale
+  evidence during an outage without reloading. Ollama is outside S1.
