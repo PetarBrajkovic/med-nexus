@@ -22,18 +22,24 @@ function Progress(props: { job: Job }) {
 
 export function ImportPage() {
   const [byId, setById] = createSignal(false);
-  const [busy, setBusy] = createSignal(false);
+  const [busy, setBusyView] = createSignal(false);
   const [job, setJob] = createSignal<Job>();
   const [error, setError] = createSignal("");
   const [resumeId, setResumeId] = createSignal<number>();
   const controller = new AbortController();
   const { signal } = controller;
   let timer: ReturnType<typeof setTimeout>;
+  let working = false;
 
   onCleanup(() => {
     controller.abort();
     clearTimeout(timer);
   });
+
+  function setBusy(value: boolean) {
+    working = value;
+    setBusyView(value);
+  }
 
   async function poll(id: number) {
     setBusy(true);
@@ -79,8 +85,19 @@ export function ImportPage() {
     }
   }
 
+  function interruptedJob() {
+    const current = job();
+    if (current?.status === "interrupted" && !resumeId()) return current;
+  }
+
+  function retry() {
+    const current = interruptedJob();
+    if (working || !current || current.total === 0) return;
+    void start(current.id);
+  }
+
   function submit(form: HTMLFormElement) {
-    if (busy()) return;
+    if (working) return;
     const fields = new FormData(form);
     if (byId()) {
       const pmids = String(fields.get("pmids")).split(/[\s,]+/).filter(Boolean);
@@ -136,12 +153,14 @@ export function ImportPage() {
       <Show when={job()}>{current => <Progress job={current()} />}</Show>
       {error() && <p role="alert" class="error">{error()}</p>}
       <Show when={resumeId()}>{id => (
-        <button onClick={() => void poll(id())}>Check status</button>
+        <button onClick={() => {
+          if (!working) void poll(id());
+        }}>Check status</button>
       )}</Show>
-      <Show when={job()}>{current => current().status === "interrupted" && !resumeId() && (
-        current().total === 0
-          ? <p>No PMID list was saved. Start a new import.</p>
-          : <button disabled={busy()} onClick={() => void start(current().id)}>Retry</button>
+      <Show when={interruptedJob()}>{current => (
+        <Show when={current().total > 0} fallback={<p>No PMID list was saved. Start a new import.</p>}>
+          <button disabled={busy()} onClick={retry}>Retry</button>
+        </Show>
       )}</Show>
     </main>
   );

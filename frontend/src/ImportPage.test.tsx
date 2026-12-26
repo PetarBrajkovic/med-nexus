@@ -79,19 +79,38 @@ it("shows the completed failure summary and all server counts", async () => {
   }
 });
 
-it("posts exact PMIDs, retries an interrupted job and follows it to completion", async () => {
-  request.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(status("interrupted"))
+it("posts exact PMIDs, retries after polling detects an interruption and completes the same job", async () => {
+  request.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(status("running"))
+    .mockResolvedValueOnce(status("interrupted"))
     .mockResolvedValueOnce(accepted()).mockResolvedValueOnce(status("running"))
     .mockResolvedValueOnce(status("completed"));
   fill(/Import by/, "pmids");
   fill(/PMIDs/, "42, 53\n64");
   await click("Start import");
   expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({ pmids: ["42", "53", "64"] });
+  expect(screen.getByText("Job 7: running")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  await tick(3000);
+  expect(screen.getByText("Job 7: interrupted")).toBeTruthy();
   await click("Retry");
-  expect(request).toHaveBeenNthCalledWith(3, "/api/imports/7/retry", expect.objectContaining({ method: "POST" }));
+  expect(request).toHaveBeenNthCalledWith(4, "/api/imports/7/retry", expect.objectContaining({ method: "POST" }));
   expect(screen.getByText("Job 7: running")).toBeTruthy();
   await tick(3000);
   expect(screen.getByText("Job 7: completed")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it("sends only one retry while the retry request is pending", async () => {
+  request.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(status("interrupted"))
+    .mockReturnValue(new Promise<Response>(() => {}));
+  await query();
+  const retry = screen.getByRole<HTMLButtonElement>("button", { name: "Retry" });
+  fireEvent.click(retry);
+  fireEvent.click(retry);
+  await tick();
+  expect(retry.disabled).toBe(true);
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(request).toHaveBeenLastCalledWith("/api/imports/7/retry", expect.objectContaining({ method: "POST" }));
 });
 
 it("requests similar articles without silently dropping expansion on rejection", async () => {
@@ -128,6 +147,7 @@ it("can check status after a lost retry response", async () => {
   await query();
   await click("Retry");
   expect(screen.getByRole("alert").textContent).toContain("confirm retry");
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   await click("Check status");
   expect(screen.getByText("Job 7: completed")).toBeTruthy();
 });
@@ -146,11 +166,14 @@ it("aborts an outstanding read and ignores a late response on unmount", async ()
   expect(request).toHaveBeenCalledTimes(2);
 });
 
-it("does not offer retry when Rust has no resolved PMID list", async () => {
-  request.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(Response.json({
-    id: 7, status: "interrupted", total: 0, indexed: 0, failed: 0, skipped: 0,
-  }));
+it("shows new-import guidance after polling detects an interruption with no resolved PMID list", async () => {
+  request.mockResolvedValueOnce(accepted())
+    .mockResolvedValueOnce(Response.json({ id: 7, status: "running", total: 0, indexed: 0, failed: 0, skipped: 0 }))
+    .mockResolvedValueOnce(Response.json({ id: 7, status: "interrupted", total: 0, indexed: 0, failed: 0, skipped: 0 }));
   await query();
+  expect(screen.queryByText(/No PMID list was saved/)).toBeNull();
+  await tick(3000);
+  expect(screen.getByText("Job 7: interrupted")).toBeTruthy();
   expect(screen.getByText(/No PMID list was saved/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
 });
