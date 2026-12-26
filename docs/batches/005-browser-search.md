@@ -23,7 +23,7 @@ and ask a public literature question. Repeat after stopping only test Python.
 
 ## Verification
 
-- Frontend: 27 tests passed; typecheck and production build passed. Rust locked
+- Frontend: 29 tests passed; typecheck and production build passed. Rust locked
   build and Python pip check passed. No Rust or Python source changes.
 - Edge on Rust 13105 with Python 18105, MySQL 8.4.11 on 13305 and Qdrant on
   16533: direct navigation, refresh and round trip via `/import` worked. The
@@ -33,3 +33,11 @@ and ask a public literature question. Repeat after stopping only test Python.
 - Nonempty results are covered by component tests only in this batch. Live
   PubMedQA import, retrieval and recovery belong to #54; set `NCBI_EMAIL`
   before launching Python for that check.
+
+## Review correction
+
+#63 `69f9acc` labels both populated and empty results with the submitted
+question, even if the draft changes while waiting. Both regression cases and
+the full frontend suite passed. Rebuilt and repeated the Edge checks above,
+including editing the field after an empty response. The tab title is still
+shared with the service status page.
