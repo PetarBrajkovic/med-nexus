@@ -100,3 +100,22 @@ input, select, textarea {
   border: 1px solid #8294a1;
   border-radius: 0.5rem;
 }
+
+.evidence-list { padding-inline-start: 1.75rem; }
+.evidence-list li {
+  margin-block: 1rem;
+  padding: 1rem;
+  border: 1px solid #d5e1e6;
+  border-radius: 0.8rem;
+  background: white;
+  overflow-wrap: anywhere;
+}
+.evidence-list h3 { margin: 0; }
+.evidence-list p { margin: 0.35rem 0; }
+.evidence-list a { color: #00685e; }
+.evidence-list blockquote {
+  margin: 0.75rem 0 0;
+  padding-inline-start: 0.85rem;
+  border-inline-start: 0.2rem solid #8294a1;
+  white-space: pre-wrap;
+}

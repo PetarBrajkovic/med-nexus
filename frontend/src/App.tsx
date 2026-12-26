@@ -1,6 +1,7 @@
 import { createRouter } from "@solidjs/router";
 import { createSignal } from "solid-js";
 import { ImportPage } from "./ImportPage";
+import { SearchPage } from "./SearchPage";
 
 type Health = { db: boolean; ai: boolean };
 type Check = "checking" | "failed" | Health;
@@ -75,6 +76,7 @@ function ServiceStatus() {
 const Router = createRouter({
   routes: [
     { path: "/", component: ServiceStatus },
+    { path: "/search", component: SearchPage },
     { path: "/import", component: ImportPage },
   ],
 });
@@ -88,6 +90,7 @@ export function App() {
             <strong>MedNexus</strong>
             <nav>
               <a href="/">Service status</a>
+              <a href="/search">Evidence search</a>
               <a href="/import">PubMed import</a>
             </nav>
           </header>
