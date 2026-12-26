@@ -3,7 +3,7 @@ from threading import Lock
 from fastembed.rerank.cross_encoder import TextCrossEncoder
 from qdrant_client import models
 
-from .embeddings import get_models
+from .embeddings import get_models, sparse_vector
 from .qdrant import ChunkStore
 from .schemas import SearchChunk, SearchRequest, SearchResponse
 
@@ -27,9 +27,7 @@ def retrieve(store: ChunkStore, body: SearchRequest) -> list[models.ScoredPoint]
         vectors["dense"] = next(encoders.dense.query_embed(body.query)).tolist()
     if body.retrieval in ("sparse", "hybrid"):
         bm25 = next(encoders.sparse.query_embed(body.query))
-        vectors["sparse"] = models.SparseVector(
-            indices=bm25.indices.tolist(), values=bm25.values.tolist()
-        )
+        vectors["sparse"] = sparse_vector(bm25)
     return store.query(vectors, limit)
 
 

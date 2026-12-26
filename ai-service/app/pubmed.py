@@ -49,10 +49,8 @@ class PubmedClient:
         if not self.params["email"]:
             raise PubmedUnavailable("Set NCBI_EMAIL before using PubMed")
         async with self.lock:
-            delay = self.next_request - monotonic()
-            while delay > 0:
+            while (delay := self.next_request - monotonic()) > 0:
                 await asyncio.sleep(delay)
-                delay = self.next_request - monotonic()
             self.next_request = monotonic() + self.interval
         try:
             response = await self.http.post(
@@ -83,7 +81,7 @@ class PubmedClient:
         if not request.similar_per_pmid:
             return seeds
 
-        result = seeds.copy()
+        result = dict.fromkeys(seeds)
         for batch in batched(seeds, 200):
             root = await self._xml(
                 "elink",
@@ -98,8 +96,9 @@ class PubmedClient:
             for seed in batch:
                 if seed not in by_seed:
                     raise PubmedUnavailable("Incomplete PubMed links")
-                result.extend(neighbors(by_seed[seed], seed, request.similar_per_pmid))
-        return list(dict.fromkeys(result))
+                for pmid in neighbors(by_seed[seed], seed, request.similar_per_pmid):
+                    result[pmid] = None
+        return list(result)
 
     async def _search(self, query: str, limit: int) -> list[str]:
         response = await self._post("esearch", term=query, retmax=limit, retmode="json")

@@ -3,7 +3,7 @@ mod contract;
 use std::time::Duration;
 
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect::Policy};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use contract::*;
 
@@ -91,33 +91,32 @@ impl PythonClient {
         self.send(request).await
     }
 
-    pub async fn resolve(&self, request: &ResolveRequest) -> Result<ResolveResponse, PythonError> {
-        let call = self
-            .http
-            .post(format!("{}/pubmed/resolve", self.base))
-            .json(request);
-        self.send(call).await
+    pub async fn resolve(
+        &self,
+        request: &ResolveRequest<'_>,
+    ) -> Result<ResolveResponse, PythonError> {
+        self.post("/pubmed/resolve", request).await
     }
 
-    pub async fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, PythonError> {
-        let call = self
-            .http
-            .post(format!("{}/pubmed/fetch", self.base))
-            .json(request);
-        self.send(call).await
+    pub async fn fetch(&self, request: &FetchRequest<'_>) -> Result<FetchResponse, PythonError> {
+        self.post("/pubmed/fetch", request).await
     }
 
     pub async fn index(&self, request: &IndexRequest) -> Result<IndexResponse, PythonError> {
-        let call = self.http.post(format!("{}/index", self.base)).json(request);
-        self.send(call).await
+        self.post("/index", request).await
     }
 
     pub async fn search(&self, request: &SearchRequest) -> Result<SearchResponse, PythonError> {
-        let call = self
-            .http
-            .post(format!("{}/search", self.base))
-            .json(request);
-        self.send(call).await
+        self.post("/search", request).await
+    }
+
+    async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, PythonError> {
+        let request = self.http.post(format!("{}{path}", self.base)).json(body);
+        self.send(request).await
     }
 
     async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, PythonError> {

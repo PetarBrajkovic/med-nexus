@@ -216,6 +216,35 @@ async fn query_counts_missing_and_matches_reordered_results_by_uuid(pool: MySqlP
 }
 
 #[sqlx::test]
+async fn only_the_first_requested_article_per_pmid_is_indexed(pool: MySqlPool) {
+    let server = MockServer::start().await;
+    let request = json!({"pmids":["3","1","3","2"]});
+    let ids = json!({"pmids":["3","1","2"]});
+    post(&server, "/pubmed/resolve", ids.clone(), ok(ids.clone())).await;
+    let mut duplicate = article("1");
+    duplicate["title"] = json!("Duplicate");
+    post(
+        &server,
+        "/pubmed/fetch",
+        ids,
+        ok(json!({
+            "documents":[article("1"),article("9"),duplicate,article("3")],"missing":["2"]
+        })),
+    )
+    .await;
+    successful_index(&server).await;
+    assert_eq!(
+        completed(&pool, &server, request).await,
+        json!({"total":3,"indexed":2,"failed":1})
+    );
+    assert_eq!(
+        find_by_pmid(&pool, "1").await.unwrap().unwrap().title,
+        "Title 1"
+    );
+    assert!(find_by_pmid(&pool, "9").await.unwrap().is_none());
+}
+
+#[sqlx::test]
 async fn unavailable_index_leaves_no_pending_rows(pool: MySqlPool) {
     let server = MockServer::start().await;
     let request = mock_articles(&server, &["1", "2"]).await;

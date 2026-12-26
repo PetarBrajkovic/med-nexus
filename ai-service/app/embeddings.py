@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from threading import Lock
 
 from fastembed import SparseTextEmbedding, TextEmbedding
+from fastembed.sparse import SparseEmbedding
 from qdrant_client.models import SparseVector
 
 
@@ -33,14 +34,15 @@ def get_models() -> _Models:
         return _models
 
 
+def sparse_vector(embedding: SparseEmbedding) -> SparseVector:
+    return SparseVector(indices=embedding.indices.tolist(), values=embedding.values.tolist())
+
+
 def embed_chunks(chunks: list[str]) -> list[ChunkEmbedding]:
     models = get_models()
     dense = models.dense.embed(chunks)
     sparse = models.sparse.embed(chunks)
     return [
-        ChunkEmbedding(
-            dense=vector.tolist(),
-            sparse=SparseVector(indices=bm25.indices.tolist(), values=bm25.values.tolist()),
-        )
+        ChunkEmbedding(dense=vector.tolist(), sparse=sparse_vector(bm25))
         for vector, bm25 in zip(dense, sparse, strict=True)
     ]

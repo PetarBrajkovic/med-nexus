@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use axum::{
     Json,
@@ -8,6 +8,7 @@ use axum::{
     },
     http::StatusCode,
 };
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use sqlx::MySqlPool;
 use tokio::{
@@ -142,30 +143,26 @@ async fn supervise(pool: &MySqlPool, job_id: u64, worker: JoinHandle<Result<(), 
     }
 }
 
-fn unique_pmids(mut pmids: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    pmids.retain(|pmid| seen.insert(pmid.clone()));
-    pmids
-}
-
 async fn expand_pmids(
     state: &AppState,
-    seeds: Vec<String>,
+    mut pmids: IndexSet<String>,
     similar_per_pmid: u32,
-) -> Result<Vec<String>, AppError> {
-    let mut expanded = seeds.clone();
-    for batch in seeds.chunks(BATCH_SIZE) {
+) -> Result<IndexSet<String>, AppError> {
+    let seed_count = pmids.len();
+    for start in (0..seed_count).step_by(BATCH_SIZE) {
+        let end = (start + BATCH_SIZE).min(seed_count);
+        let batch: Vec<_> = pmids[start..end].iter().map(String::as_str).collect();
         let request = ResolveRequest::ByPmids {
-            pmids: batch.to_vec(),
+            pmids: &batch,
             similar_per_pmid: Some(similar_per_pmid),
         };
         let resolved = state.python.resolve(&request).await?;
-        if !resolved.pmids.starts_with(batch) {
+        if !resolved.pmids.iter().take(batch.len()).eq(&batch) {
             return Err(AppError::ImportUnresolved);
         }
-        expanded.extend(resolved.pmids.into_iter().skip(batch.len()));
+        pmids.extend(resolved.pmids.into_iter().skip(batch.len()));
     }
-    Ok(unique_pmids(expanded))
+    Ok(pmids)
 }
 
 async fn run(state: AppState, job_id: u64, request: ImportRequest) -> Result<(), AppError> {
@@ -178,13 +175,13 @@ async fn run(state: AppState, job_id: u64, request: ImportRequest) -> Result<(),
                     max_results: Some(max_results),
                 })
                 .await?;
-            (unique_pmids(resolved.pmids), false)
+            (IndexSet::from_iter(resolved.pmids), false)
         }
         ImportRequest::Pmids {
             pmids,
             similar_per_pmid,
         } => {
-            let seeds = unique_pmids(pmids);
+            let seeds = IndexSet::from_iter(pmids);
             if similar_per_pmid == 0 {
                 (seeds, true)
             } else {
@@ -197,32 +194,28 @@ async fn run(state: AppState, job_id: u64, request: ImportRequest) -> Result<(),
         ..Default::default()
     };
     jobs::progress(&state.pool, job_id, &counts).await?;
+    let unique: Vec<_> = unique.into_iter().collect();
     for batch in unique.chunks(BATCH_SIZE) {
         let _writer = PUBMED_WRITER.lock().await;
         let rows = documents::existing_pubmed(&state.pool, batch).await?;
-        let mut existing = HashMap::new();
-        let mut indexed = HashSet::new();
-        for row in rows {
-            if row.indexed {
-                indexed.insert(row.pmid);
-            } else {
-                existing.insert(row.pmid, row.id);
-            }
+        let existing: HashMap<_, _> = rows.iter().map(|row| (&row.pmid, row)).collect();
+        let mut work = PendingBatch::new();
+        for pmid in batch {
+            let previous = match existing.get(pmid) {
+                Some(row) if row.indexed => continue,
+                Some(row) => Some(row.id),
+                None => None,
+            };
+            work.insert(pmid, previous);
         }
-        let work: Vec<_> = batch
-            .iter()
-            .filter(|p| !indexed.contains(*p))
-            .cloned()
-            .collect();
         let skipped = batch.len() - work.len();
-        counts.skipped += skipped;
-        if skipped > 0 && !work.is_empty() {
+        if skipped > 0 {
+            counts.skipped += skipped;
             jobs::progress(&state.pool, job_id, &counts).await?;
         }
-        let successes = import_batch(&state, job_id, &work, resolve_ids, &existing).await?;
-        counts.indexed += successes;
-        counts.failed += work.len() - successes;
-        jobs::progress(&state.pool, job_id, &counts).await?;
+        if !work.is_empty() {
+            import_batch(&state, job_id, work, resolve_ids, &mut counts).await?;
+        }
     }
     Ok(())
 }
@@ -232,21 +225,13 @@ async fn retry_documents(state: AppState, job_id: u64) -> Result<(), AppError> {
     let job = jobs::find(&state.pool, job_id)
         .await?
         .ok_or(AppError::NotFound)?;
-    let rows = documents::job_documents(&state.pool, job_id).await?;
-    let mut pmids = Vec::new();
-    let mut existing = HashMap::new();
-    let mut already_indexed = 0;
-    for row in rows {
-        if row.indexed {
-            already_indexed += 1;
-        } else {
-            pmids.push(row.pmid.clone());
-            existing.insert(row.pmid, row.id);
-        }
-    }
+    let mut rows = documents::job_documents(&state.pool, job_id).await?;
+    let linked = rows.len();
+    rows.retain(|row| !row.indexed);
+    let already_indexed = linked - rows.len();
     let indexed = already_indexed.max(job.indexed as usize);
     let skipped = job.skipped as usize;
-    let accounted = indexed + skipped + pmids.len();
+    let accounted = indexed + skipped + rows.len();
     let mut counts = jobs::Progress {
         total: accounted.max(job.total as usize),
         indexed,
@@ -254,39 +239,38 @@ async fn retry_documents(state: AppState, job_id: u64) -> Result<(), AppError> {
         failed: (job.total as usize).saturating_sub(accounted),
     };
     jobs::progress(&state.pool, job_id, &counts).await?;
-    for batch in pmids.chunks(BATCH_SIZE) {
-        let successes = import_batch(&state, job_id, batch, false, &existing).await?;
-        counts.indexed += successes;
-        counts.failed += batch.len() - successes;
-        jobs::progress(&state.pool, job_id, &counts).await?;
+    for batch in rows.chunks(BATCH_SIZE) {
+        let work = batch
+            .iter()
+            .map(|row| (row.pmid.as_str(), Some(row.id)))
+            .collect();
+        import_batch(&state, job_id, work, false, &mut counts).await?;
     }
     Ok(())
 }
 
+type PendingBatch<'a> = IndexMap<&'a str, Option<Uuid>>;
+
 async fn import_batch(
     state: &AppState,
     job_id: u64,
-    pmids: &[String],
+    mut pending: PendingBatch<'_>,
     resolve_ids: bool,
-    existing: &HashMap<String, Uuid>,
-) -> Result<usize, AppError> {
-    if pmids.is_empty() {
-        return Ok(0);
-    }
-    let (articles, missing) = match fetch_articles(state, pmids, resolve_ids).await {
+    counts: &mut jobs::Progress,
+) -> Result<(), AppError> {
+    let pmids: Vec<_> = pending.keys().copied().collect();
+    let (articles, missing) = match fetch_articles(state, &pmids, resolve_ids).await {
         Ok(articles) => (articles, "Missing PubMed article".to_owned()),
         Err(error) => {
             tracing::warn!(job_id, %error, "could not fetch PubMed articles");
             (Vec::new(), error)
         }
     };
-    let mut expected: HashSet<_> = pmids.iter().map(String::as_str).collect();
     let mut documents = Vec::new();
     for article in articles {
-        if !expected.remove(article.pmid.as_str()) {
+        let Some(previous) = pending.swap_remove(article.pmid.as_str()) else {
             continue;
-        }
-        let previous = existing.get(&article.pmid).copied();
+        };
         match save(state, job_id, article, previous).await {
             Ok(document) => documents.push(document),
             Err(sqlx::Error::Database(error))
@@ -302,26 +286,28 @@ async fn import_batch(
             Err(error) => return Err(error.into()),
         }
     }
-    for pmid in expected {
-        if let Some(&id) = existing.get(pmid) {
-            documents::fail_pubmed(&state.pool, id, job_id, &missing).await?;
-        }
+    for id in pending.into_values().flatten() {
+        documents::fail_pubmed(&state.pool, id, job_id, &missing).await?;
     }
-    if documents.is_empty() {
-        return Ok(0);
-    }
-    let request = IndexRequest { documents };
-    index_batch(state, request).await
+    let indexed = if documents.is_empty() {
+        0
+    } else {
+        index_batch(state, IndexRequest { documents }).await?
+    };
+    counts.indexed += indexed;
+    counts.failed += pmids.len() - indexed;
+    jobs::progress(&state.pool, job_id, counts).await?;
+    Ok(())
 }
 
 async fn fetch_articles(
     state: &AppState,
-    pmids: &[String],
+    pmids: &[&str],
     resolve_ids: bool,
 ) -> Result<Vec<PubmedDocument>, String> {
     if resolve_ids {
         let request = ResolveRequest::ByPmids {
-            pmids: pmids.to_vec(),
+            pmids,
             similar_per_pmid: None,
         };
         let resolved = state
@@ -335,9 +321,7 @@ async fn fetch_articles(
     }
     state
         .python
-        .fetch(&FetchRequest {
-            pmids: pmids.to_vec(),
-        })
+        .fetch(&FetchRequest { pmids })
         .await
         .map(|response| response.documents)
         .map_err(|error| error.to_string())

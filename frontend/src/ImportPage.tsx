@@ -36,15 +36,19 @@ export function ImportPage() {
     clearTimeout(timer);
   });
 
-  function setBusy(value: boolean) {
-    working = value;
-    setBusyView(value);
+  function begin() {
+    working = true;
+    setBusyView(true);
+    setResumeId(undefined);
+    setError("");
+  }
+
+  function finish() {
+    working = false;
+    setBusyView(false);
   }
 
   async function poll(id: number) {
-    setBusy(true);
-    setResumeId(undefined);
-    setError("");
     try {
       const current = await readJob(id, signal);
       if (signal.aborted) return;
@@ -58,13 +62,11 @@ export function ImportPage() {
       setError(`Could not refresh job ${id}. Its current status is unknown.`);
       setResumeId(id);
     }
-    setBusy(false);
+    finish();
   }
 
   async function start(input: ImportRequest | number) {
-    setBusy(true);
-    setError("");
-    setResumeId(undefined);
+    begin();
     if (typeof input !== "number") setJob(undefined);
     try {
       const id = await submitImport(input, signal);
@@ -73,7 +75,7 @@ export function ImportPage() {
       void poll(id);
     } catch (err) {
       if (signal.aborted) return;
-      setBusy(false);
+      finish();
       if (typeof input === "number") {
         setError("Could not confirm retry. Check the job status before retrying.");
         setResumeId(input);
@@ -154,7 +156,10 @@ export function ImportPage() {
       {error() && <p role="alert" class="error">{error()}</p>}
       <Show when={resumeId()}>{id => (
         <button onClick={() => {
-          if (!working) void poll(id());
+          if (working) return;
+          const jobId = id();
+          begin();
+          void poll(jobId);
         }}>Check status</button>
       )}</Show>
       <Show when={interruptedJob()}>{current => (

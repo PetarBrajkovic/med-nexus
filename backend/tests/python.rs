@@ -82,7 +82,7 @@ async fn resolve_matches_contract() {
         query: "metformin gestational diabetes".into(),
         max_results: Some(100),
     };
-    let pmids = vec!["21645374".into(), "18802093".into()];
+    let pmids = &["21645374", "18802093"];
     let by_pmids = ResolveRequest::ByPmids {
         pmids,
         similar_per_pmid: Some(10),
@@ -99,7 +99,7 @@ async fn resolve_matches_contract() {
 async fn fetch_matches_contract() {
     let server = MockServer::start().await;
     let ai = PythonClient::new(&server.uri()).unwrap();
-    let pmids = vec!["21645374".into(), "18802093".into()];
+    let pmids = &["21645374", "18802093"];
     let fetch = "POST /pubmed/fetch";
     post(
         &server,
@@ -180,7 +180,7 @@ fn resolve_omits_unused_fields_in_both_modes() {
         max_results: None,
     };
     let pmids = ResolveRequest::ByPmids {
-        pmids: vec!["21645374".into()],
+        pmids: &["21645374"],
         similar_per_pmid: None,
     };
     assert_eq!(

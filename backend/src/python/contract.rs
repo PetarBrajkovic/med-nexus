@@ -10,14 +10,14 @@ pub struct HealthResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
-pub enum ResolveRequest {
+pub enum ResolveRequest<'a> {
     ByQuery {
         query: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         max_results: Option<u32>,
     },
     ByPmids {
-        pmids: Vec<String>,
+        pmids: &'a [&'a str],
         #[serde(skip_serializing_if = "Option::is_none")]
         similar_per_pmid: Option<u32>,
     },
@@ -29,8 +29,8 @@ pub struct ResolveResponse {
 }
 
 #[derive(Debug, Serialize)]
-pub struct FetchRequest {
-    pub pmids: Vec<String>,
+pub struct FetchRequest<'a> {
+    pub pmids: &'a [&'a str],
 }
 
 #[derive(Debug, Deserialize)]
