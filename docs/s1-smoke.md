@@ -3,71 +3,86 @@
 **Checkpoint incomplete.** At product base `2a2a41cc25306576182b5252860cb493cb558582`,
 the live browser ran the expanded PubMed import, all-skipped repeat, cold gold
 retrieval, Python outage and Rust restart. PubMed did not render the linked
-article in the browser, and the interrupted job did not offer **Retry**.
+article in the browser, and the interrupted job did not offer **Retry** ([#65](https://github.com/PetarBrajkovic/med-nexus/issues/65)).
 A direct call to Rust confirmed backend recovery; it did not pass browser retry.
 
 ## Run on Windows
 
-Use a clean worktree and Windows Git Bash. Follow the
-[Python](../ai-service/README.md), [Rust](../backend/README.md) and
-[frontend](../frontend/README.md) setup/build instructions. The READMEs describe
-individual services, but do not by themselves explain how to boot fresh isolated
-native stores. For this smoke, do **not** use the backend README's normal database
-or create `backend/.env`: the runner supplies the equivalent disposable settings.
+Use a clean worktree and Windows Git Bash. The root README links this runbook,
+which is the disposable setup entry point. The [Python](../ai-service/README.md),
+[Rust](../backend/README.md) and [frontend](../frontend/README.md) READMEs alone
+still do not cover isolated native startup. If “only the READMEs” means the
+README bodies without linked instructions, that criterion is not met; the
+README-linked procedure below needs no out-of-band setup notes. Do **not** use the
+backend README's normal database or create `backend/.env` for this smoke.
+
 Prerequisites: CPython 3.14, Node 24, Rust/MSVC, MySQL 8.4 native binaries, Edge,
-GitHub CLI and internet access to GitHub, NCBI and (on cache miss) Hugging Face.
-Ollama is not required for S1 evidence search. Configure a monitored `NCBI_EMAIL`
-privately in Windows User scope; do not echo it, place it in `.env`, or pass it on
-the command line. Launcher exit code 12 means the setting is missing or blank.
-No NCBI key is needed; the runner does not use one.
+GitHub CLI, `unzip`, and internet access to GitHub, NCBI and (on cache miss)
+Hugging Face. Ollama is not required. Smoke-only Python dependencies are Playwright
+(Edge automation), PyMySQL (disposable database bootstrap and read-only probes),
+pywin32 (Windows Job Objects) and psutil (TCP listener PIDs). Configure a monitored
+`NCBI_EMAIL` privately in Windows User scope; do not echo it, place it in `.env`,
+or pass it on the command line. Launcher exit code 12 means the setting is
+missing or blank. No NCBI key is needed; the runner does not use one.
 
-From the repo root:
-
-```bash
-(cd frontend && npm ci && npm test && npm run build)
-(cd backend && SQLX_OFFLINE=true cargo build --locked)
-(cd ai-service && py -3.14 -m venv .venv)
-pyexe=ai-service/.venv/Scripts/python.exe
-"$pyexe" -m pip install --only-binary=:all: -r ai-service/requirements.txt
-"$pyexe" -m pip install playwright==1.66.1 PyMySQL==1.2.4
-"$pyexe" -m pip check
-```
+From the repo root, run this as one block: a failed setup command exits the
+subshell before the smoke can pick up stale build or download artifacts. Adjust
+the MySQL binary path if needed.
 
 ```bash
-scratch=$(mktemp -d)
-gh release download v1.20.0 -R qdrant/qdrant \
-  -p qdrant-x86_64-pc-windows-msvc.zip -D "$scratch"
-unzip -q "$scratch/qdrant-x86_64-pc-windows-msvc.zip" -d "$scratch"
-gh api -H 'Accept: application/vnd.github.raw+json' \
-  repos/pubmedqa/pubmedqa/contents/data/ori_pqal.json > "$scratch/pqa-l.json"
-sha256sum "$scratch/pqa-l.json"
+(
+  set -euo pipefail
+  scratch=$(mktemp -d)
+  printf 'Download and Rust build scratch: %s\n' "$scratch"
+  rust_target=$(cygpath -am "$scratch/rust-target")
+  (cd frontend && npm ci && npm test && npm run build)
+  (cd backend && SQLX_OFFLINE=true cargo build --locked --target-dir "$rust_target")
+  (cd ai-service && py -3.14 -m venv .venv)
+  pyexe=ai-service/.venv/Scripts/python.exe
+  "$pyexe" -m pip install --only-binary=:all: -r ai-service/requirements.txt \
+    playwright==1.66.1 PyMySQL==1.2.4 pywin32==312 psutil==7.2.2
+  "$pyexe" -m pip check
+
+  gh release download v1.20.0 -R qdrant/qdrant \
+    -p qdrant-x86_64-pc-windows-msvc.zip -D "$scratch"
+  unzip -q "$scratch/qdrant-x86_64-pc-windows-msvc.zip" -d "$scratch"
+  pqa_revision=1f00b98d5cc626844bf8c4ca513b6e62c40071ec
+  gh api -H 'Accept: application/vnd.github.raw+json' \
+    "repos/pubmedqa/pubmedqa/contents/data/ori_pqal.json?ref=$pqa_revision" \
+    > "$scratch/pqa-l.json"
+  qdrant=$(cygpath -am "$scratch/qdrant.exe")
+  dataset=$(cygpath -am "$scratch/pqa-l.json")
+
+  "$pyexe" -u scripts/s1-smoke/run.py --headed \
+    --mysql-bin 'C:/Program Files/MySQL/MySQL Server 8.4/bin' \
+    --qdrant "$qdrant" --backend "$rust_target/debug/backend.exe" \
+    --dataset "$dataset"
+)
 ```
 
-```bash
-"$pyexe" -u scripts/s1-smoke/run.py --headed \
-  --mysql-bin 'C:/Program Files/MySQL/MySQL Server 8.4/bin' \
-  --qdrant "$(cygpath -am "$scratch/qdrant.exe")" \
-  --backend backend/target/debug/backend.exe \
-  --dataset "$(cygpath -am "$scratch/pqa-l.json")"
-```
+The runner checks the pinned PQA-L digest before starting any service. It refuses
+to use busy ports `13306` (MySQL), `16633`/`16634` (Qdrant HTTP/gRPC), `18106`
+(Python) and `13106` (Rust). Every service binds to loopback. Preflight is not a
+port reservation: the runner checks listener PIDs against each service's Windows
+Job Object before probing readiness or passing endpoints to a consumer. MySQL
+bootstrap checks `@@datadir` again on the very connection that will change accounts
+and create the schema. Qdrant runs in the disposable directory with a fresh
+collection. Rust runs outside the worktree so it cannot pick up a project `.env`.
+The PowerShell launcher reads the User setting into the Python launch environment
+only; service output is discarded. Do not enable raw request traces or paste
+unsanitized logs. No fixtures, route intercepts, scripted upstream responses or
+user stores are used by the acceptance run. The public model cache may be reused.
 
-The runner refuses to start unless ports `13306` (MySQL), `16633`/`16634`
-(Qdrant HTTP/gRPC), `18106` (Python) and `13106` (Rust) are available. It binds
-all services to loopback, creates a fresh MySQL data directory and schema/user,
-and runs Qdrant in a new temporary directory with a fresh collection. Rust runs
-outside the worktree so it cannot pick up a project `.env`. The PowerShell
-launcher reads the User setting into the Python launch environment only; child
-output is discarded. Do not enable raw request traces or paste unsanitized logs.
-There are no fixtures, route intercepts, scripted upstream responses or existing
-user stores in this check. The public model cache may be reused.
-
-Exit zero means the full automated acceptance passed. On normal exit or failure,
-the runner stops just the processes it started, closes its Edge session and
-removes its temporary stores. If abruptly terminated, verify ownership before
-stopping any leftovers, and remove only that run's disposable directory. Do not
-free ports by killing unknown listeners. If Windows holds a port in `TIME_WAIT`,
-wait before rerunning. The external download scratch directory is separate; remove
-it after the demo if desired.
+Exit zero means full automated acceptance passed. The runner closes its Edge
+session and drains each service's Windows Job Object, even when its launcher has
+already exited. It removes disposable stores only after confirming all jobs
+are empty. Cleanup failures are reported separately from any original failure.
+If termination cannot be confirmed, the runner reports the retained directory;
+verify its processes are gone before removing it. Kill-on-close is a fallback
+for abrupt runner exit, not a guarantee that stores were removed. Do not free
+ports by killing unknown listeners. If Windows holds a port in `TIME_WAIT`,
+wait before rerunning. The download/build scratch path printed by the setup
+block is separate; remove it after the demo if desired.
 
 ## Demo / expected behavior
 
@@ -91,8 +106,9 @@ it after the demo if desired.
   Edge shows the running job, a read-only query of the disposable database waits
   until all 20 rows are linked and at least one is pending. The runner then kills
   only test Rust, restarts it against the same disposable stores and leaves the
-  import page open. `interrupted` must be visible; **Check status** can resume a
-  poll if one was lost. Clicking **Retry** must complete that same job. If no
+  import page open. `interrupted` must be visible. The runner waits up to 150 seconds for the
+  interrupted heading, clicking **Check status** if a failed poll exposes it
+  during that wait. Clicking **Retry** must complete that same job. If no
   button appears, the runner calls the Rust retry endpoint and polls it only as
   a diagnostic, then fails the browser check. No direct API call can turn that
   failure into a pass.
@@ -102,22 +118,49 @@ it after the demo if desired.
 Windows native MySQL 8.4.11, Qdrant 1.20.0, CPython 3.14, Rust 1.100.0,
 Node 24.19.0 and headed Edge 159.0.4402.78. Official PQA-L: 1,000 records;
 file SHA-256 `8b3276be8942ebbd77f3ddcda12c1749bf0e490045a736fd8438ee40cf37a41d`.
-Timings below are from the headed runner; job times include the page's three-second
+Timings below are from the corrected runbook block (exit 1); job times include the page's three-second
 poll cadence. No model downloads were included. Cold means the first reranked
 search in that Python process: indexing had loaded the embedding models, but not
 prewarmed the reranker. Rust's search deadline is 60 s.
 
 | Check | Live evidence | Outcome |
 | --- | --- | --- |
-| Clean native startup | MySQL init 1.77 s; readiness MySQL 1.18 s, Qdrant 0.50 s, Python 2.55 s, Rust 1.53 s; Rust served production SPA | Pass (runner supplements READMEs) |
-| Expanded import | Job 1, browser POST `202`; `completed` in 9.52 s; 40 indexed, 0 failed, 0 skipped. MySQL verified all 20 seeds plus 20 related PMIDs | Pass |
-| Repeat same request | Job 2, browser POST `202`; `completed` in 3.42 s; 40 skipped, 0 indexed, 0 failed | Pass |
-| Cold gold search | Browser `200` in 5.75 s and gold `21645374` visible at rank 1 of 8 | Pass for retrieval |
+| Clean native startup | MySQL init 1.80 s; readiness MySQL 0.46 s, Qdrant 0.17 s, Python 2.70 s, Rust 1.19 s; Rust served production SPA | Pass (runner supplements READMEs) |
+| Expanded import | Job 1, browser POST `202`; `completed` in 9.53 s; 40 indexed, 0 failed, 0 skipped. MySQL verified all 20 seeds plus 20 related PMIDs | Pass |
+| Repeat same request | Job 2, browser POST `202`; `completed` in 3.41 s; 40 skipped, 0 indexed, 0 failed | Pass |
+| Cold gold search | Browser `200` in 3.77 s and gold `21645374` visible at rank 1 of 8 | Pass for retrieval |
 | Working link | Canonical href and browser navigation correct; headed Edge got `200` with challenge markers, no article ID or title rendered in 15 s | Not verified (external) |
-| Stop test Python | Browser `502 ai_unavailable` in 2.09 s; clean error/no evidence; Rust health `db: true, ai: false` | Pass |
-| Restart test Rust mid-import | Job 3 `running` at kill (0.80 s; 20 linked, 20 pending); same browser job `interrupted` 3.35 s after submit | Pass for interruption |
-| Retry after restart | No **Retry** button. Diagnostic Rust POST `/api/imports/3/retry` returned `202`; same job `completed` in 2.23 s with 20 indexed, 0 failed | Browser blocked; backend confirmed |
-| Cleanup | Owned processes stopped, ports no longer listening, temporary stores removed | Pass |
+| Stop test Python | Browser `502 ai_unavailable` in 2.08 s; clean error/no evidence; Rust health `db: true, ai: false` | Pass |
+| Restart test Rust mid-import | Job 3 `running` at kill (0.80 s; 20 linked, 20 pending); same browser job `interrupted` 3.05 s after submit | Pass for interruption |
+| Retry after restart | No **Retry** button. Diagnostic Rust POST `/api/imports/3/retry` returned `202`; same job `completed` in 1.62 s with 20 indexed, 0 failed | Browser blocked; backend confirmed |
+| Cleanup | All owned process jobs drained; temporary stores removed; no smoke ports listening after acceptance failure | Pass |
+
+### Runner safety checks
+
+After setup, with the acceptance runner stopped, run:
+
+```bash
+ai-service/.venv/Scripts/python.exe -u scripts/s1-smoke/test_safety.py -v
+```
+
+All five checks passed. They use temporary stores, an ephemeral listener and a
+separate Edge session. Set `S1_TEST_MYSQL_BIN` if MySQL is installed elsewhere.
+
+- A foreign listener was rejected without probing it and was still reachable
+  after stopping the owned test job. A wrong `@@datadir` against a real disposable
+  MySQL rejected bootstrap; blank-root login still worked and neither schema nor
+  user existed.
+- A descendant listened after its launcher exited. An injected termination
+  failure preserved both the original failure and the directory while the child
+  was live. Real termination then drained the job and cleared the listener.
+- The runner rejected altered PQA-L bytes even with the expected first key and
+  record count. Separately, injecting a failing `npm ci` into the runbook block
+  exited with that failure and never reached Cargo, GitHub or the runner.
+- The status wait timed out when neither signal appeared and resumed when a
+  delayed **Check status** button appeared. In a separate live diagnostic with a
+  four-second delay before restarting Rust, Edge resumed the failed poll for the
+  same job and showed `interrupted` in 7.04 s. Browser retry was still blocked by
+  #65; the diagnostic API retry was not an acceptance pass.
 
 ### Product defect (report separately)
 
@@ -142,8 +185,9 @@ No product code was changed.
   unresolved expansion (`total = 0`). Killing a real worker is timing-sensitive;
   missing the pending window is a failed smoke, not evidence of bad recovery.
 - `npm test`: 29 passed; frontend typecheck/build, locked Rust build and
-  `cargo fmt --check`, and Python `pip check` passed. Python `pytest -q`: 62 passed,
-  6 Qdrant-marked checks skipped (no separate `QDRANT_TEST_URL` configured for
-  pytest); the browser smoke used real Qdrant. Rust integration suite, Ollama,
-  model-download cold latency and broader retrieval quality were not measured.
+  `cargo fmt --check`, and Python `pip check` passed. The correction did not rerun
+  Python or Rust integration suites; the earlier Python suite passed 62 checks
+  with 6 Qdrant-marked checks skipped. This browser smoke used real Qdrant.
+  Ollama, cold model downloads, broader retrieval quality and stale evidence
+  during an outage without reloading were not tested.
 - The parent owns the issue report, branch integration and any GitHub writes.

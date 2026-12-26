@@ -21,4 +21,4 @@ See [the plan](./docs/PLAN.md) for scope and design and [the glossary](./docs/GL
 - Qdrant (Windows binary)
 - Ollama (Windows)
 
-Setup instructions will be added as the toolchain gets installed.
+For an isolated Windows demo, follow the [disposable S1 setup](./docs/s1-smoke.md).
