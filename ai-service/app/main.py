@@ -5,13 +5,14 @@ from contextlib import asynccontextmanager, closing
 from uuid import UUID
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from qdrant_client.http.exceptions import ApiException
 
 from .answer import answer, score_cutoff
 from .indexing import index_document
 from .ollama import MODEL, OLLAMA_URL, OllamaClient, OllamaUnavailable
+from .pdf import InvalidPdf, extract_upload
 from .pubmed import InvalidInput, PubmedClient, PubmedUnavailable
 from .qdrant import ChunkStore, IncompatibleCollection
 from .schemas import (
@@ -22,6 +23,7 @@ from .schemas import (
     HealthResponse,
     IndexRequest,
     IndexResponse,
+    PdfExtractResponse,
     ResolveRequest,
     ResolveResponse,
     SearchRequest,
@@ -85,6 +87,31 @@ async def resolve(body: ResolveRequest, request: Request) -> ResolveResponse:
 @app.post("/pubmed/fetch")
 async def fetch(body: FetchRequest, request: Request) -> FetchResponse:
     return await request.app.state.pubmed.fetch(body.pmids)
+
+
+@app.post(
+    "/pdf/extract",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "additionalProperties": False,
+                    "properties": {"file": {"type": "string", "format": "binary"}},
+                },
+                "encoding": {"file": {"contentType": "application/pdf"}},
+            }},
+        },
+    },
+    responses={422: {"description": "Invalid upload or unreadable PDF"}},
+)
+async def extract_pdf(request: Request) -> PdfExtractResponse:
+    try:
+        return await extract_upload(request)
+    except InvalidPdf as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
 
 
 async def reachable(client: httpx.AsyncClient, url: str) -> bool:

@@ -1,0 +1,211 @@
+import asyncio
+from io import BytesIO
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+from app.main import app
+
+
+@pytest.fixture
+def client():
+    with TestClient(app) as client:
+        yield client
+
+
+def pdf_bytes(
+    *page_content: bytes,
+    password: str | None = None,
+    bookmarks: tuple[tuple[str, int], ...] = (),
+    to_unicode: bytes | None = None,
+) -> bytes:
+    writer = PdfWriter()
+    for content in page_content:
+        page = writer.add_blank_page(240, 200)
+        font = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })
+        if to_unicode is not None:
+            mapping = DecodedStreamObject()
+            mapping.set_data(to_unicode)
+            font[NameObject("/ToUnicode")] = mapping
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
+        })
+        stream = DecodedStreamObject()
+        stream.set_data(content)
+        page.replace_contents(stream)
+    for title, page in bookmarks:
+        writer.add_outline_item(title=title, page_number=page)
+    if password is not None:
+        writer.encrypt(password)
+    data = BytesIO()
+    writer.write(data)
+    return data.getvalue()
+
+
+def text(*lines: str) -> bytes:
+    operators = "\n".join(f"({line}) Tj T*" for line in lines)
+    return f"BT /F1 10 Tf 12 TL 10 170 Td\n{operators}\nET".encode("ascii")
+
+
+def post_pdf(client, data):
+    return client.post("/pdf/extract", files={"file": ("test.pdf", data, "application/pdf")})
+
+
+def test_extracts_headings_and_preserves_page_provenance(client):
+    data = pdf_bytes(
+        text("Front matter", "1. Introduction", "Opening sentence."),
+        b"",
+        text("Continued sentence.", "Methods", "Two measurements."),
+    )
+    response = post_pdf(client, data)
+    assert response.status_code == 200
+    assert response.json() == {
+        "page_count": 3,
+        "pages": [
+            {"page": 1, "text": "Front matter\n1. Introduction\nOpening sentence."},
+            {"page": 2, "text": ""},
+            {"page": 3, "text": "Continued sentence.\nMethods\nTwo measurements."},
+        ],
+        "sections": [
+            {"title": "1. Introduction", "start_page": 1,
+             "text": "1. Introduction\nOpening sentence.\n\nContinued sentence."},
+            {"title": "Methods", "start_page": 3, "text": "Methods\nTwo measurements."},
+        ],
+    }
+
+
+def test_page_fallback_preserves_two_columns_in_content_order(client):
+    data = pdf_bytes(
+        text("Methods are explained here.", "Left column ends.")
+        + b"\nBT /F1 10 Tf 140 170 Td (Right column starts.) Tj ET",
+        text("Second page."),
+    )
+    response = post_pdf(client, data)
+    assert response.status_code == 200
+    assert response.json() == {
+        "page_count": 2,
+        "pages": [
+            {"page": 1, "text": "Methods are explained here.\nLeft column ends.\nRight column starts."},
+            {"page": 2, "text": "Second page."},
+        ],
+        "sections": [],
+    }
+
+
+def test_bookmarks_need_an_unambiguous_extracted_heading_on_the_destination_page(client):
+    data = pdf_bytes(
+        text("Old heading", "Repeated label", "Repeated label"),
+        text("Study design", "Measure distance."),
+        bookmarks=(("Study design", 1), ("Old heading", 1), ("Repeated label", 0)),
+    )
+    response = post_pdf(client, data)
+    assert response.status_code == 200
+    assert response.json()["sections"] == [
+        {"title": "Study design", "start_page": 2, "text": "Study design\nMeasure distance."},
+    ]
+
+
+@pytest.mark.parametrize("data, detail", [
+    (b"", "PDF must not be empty"),
+    (b"Not a PDF", "Unreadable PDF"),
+    (b"%PDF-1.7\nprivate malformed bytes", "Unreadable PDF"),
+    (pdf_bytes(text("A"), to_unicode=b"1 beginbfchar\n<41> <D800>\nendbfchar"), "Unreadable PDF"),
+    (pdf_bytes(text("text"), password="test-password"), "Encrypted PDF"),
+    (pdf_bytes(text("text"), password=""), "Encrypted PDF"),
+    (pdf_bytes(b"q 30 0 0 30 10 10 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00\nEI Q"),
+     "PDF contains no extractable text"),
+])
+def test_rejects_invalid_pdf_without_disclosing_input(client, caplog, data, detail):
+    response = post_pdf(client, data)
+    assert response.status_code == 422
+    assert response.json() == {"detail": detail}
+    assert "private malformed bytes" not in caplog.text
+
+
+@pytest.mark.parametrize("files", [
+    {"wrong_field": ("one.pdf", b"first", "application/pdf")},
+    [("file", ("one.pdf", b"first")), ("file", ("two.pdf", b"second"))],
+    [("file", ("one.pdf", b"first")), ("other", (None, "value"))],
+    {"file": (None, "not a file")},
+])
+def test_requires_exactly_one_file_field(client, files):
+    response = client.post("/pdf/extract", files=files)
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Expected one multipart file field named file"}
+
+
+@pytest.mark.parametrize("kwargs", [
+    {},
+    {"json": {"file": "no"}},
+    {"content": b"not a form", "headers": {"Content-Type": "multipart/form-data"}},
+    {"content": b"not a form", "headers": {"Content-Type": "multipart/form-data; boundary=example"}},
+])
+def test_rejects_missing_or_malformed_multipart(client, kwargs):
+    response = client.post("/pdf/extract", **kwargs)
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Expected one multipart file field named file"}
+
+
+@pytest.mark.parametrize("name, mime, expected", [
+    ("paper.txt", "application/pdf", 200),
+    ("paper.PDF", None, 200),
+    ("paper.txt", None, 422),
+    ("paper.pdf", "application/octet-stream", 422),
+])
+def test_upload_mime_and_missing_mime_fallback(client, name, mime, expected):
+    mime_header = f"Content-Type: {mime}\r\n" if mime else ""
+    head = f'--upload\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n{mime_header}\r\n'
+    response = client.post(
+        "/pdf/extract",
+        content=head.encode() + pdf_bytes(text("Example")) + b"\r\n--upload--\r\n",
+        headers={"Content-Type": "multipart/form-data; boundary=upload"},
+    )
+    assert response.status_code == expected
+    if expected == 422:
+        assert response.json() == {"detail": "Expected application/pdf"}
+
+
+def test_upload_file_byte_limit(client):
+    payload = pdf_bytes(text("Example"))
+    startxref = payload.rindex(b"startxref")
+    before, after = payload[:startxref], payload[startxref:]
+    padded = before + b"\n" * (20_971_520 - len(payload)) + after
+    assert post_pdf(client, padded).status_code == 200
+    oversized = post_pdf(client, padded + b"\n")
+    assert oversized.status_code == 422
+    assert oversized.json() == {"detail": "PDF must be at most 20 MiB"}
+
+
+def test_upload_bounds_chunked_multipart_before_extraction():
+    async def body():
+        yield b'--upload\r\nContent-Disposition: form-data; name="file"; filename="test.pdf"\r\n\r\n'
+        for _ in range(21):
+            yield b"a" * (1024 * 1024)
+        raise AssertionError("Must stop reading oversized request")
+
+    async def post_chunked():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            return await client.post(
+                "/pdf/extract", content=body(), headers={"Content-Type": "multipart/form-data; boundary=upload"},
+            )
+
+    response = asyncio.run(post_chunked())
+    assert response.status_code == 422
+    assert response.json() == {"detail": "PDF must be at most 20 MiB"}
+
+
+def test_extract_openapi(client):
+    route = client.get("/openapi.json").json()["paths"]["/pdf/extract"]["post"]
+    multipart = route["requestBody"]["content"]["multipart/form-data"]
+    assert multipart["schema"]["required"] == ["file"]
+    assert multipart["schema"]["properties"]["file"]["format"] == "binary"
+    assert route["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/PdfExtractResponse",
+    }

@@ -66,6 +66,23 @@ class FetchResponse(BaseModel):
     missing: list[str]
 
 
+class PdfPage(BaseModel):
+    page: PositiveUInt32
+    text: str
+
+
+class PdfSection(BaseModel):
+    title: NonBlank
+    start_page: PositiveUInt32
+    text: str
+
+
+class PdfExtractResponse(BaseModel):
+    page_count: PositiveUInt32
+    pages: list[PdfPage]
+    sections: list[PdfSection]
+
+
 class IndexPage(BaseModel):
     page: UInt32 | None = None
     section: str | None = None
