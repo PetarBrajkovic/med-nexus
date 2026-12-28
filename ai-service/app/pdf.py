@@ -1,7 +1,7 @@
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import BinaryIO
 from zlib import error as ZlibError
 
@@ -40,13 +40,23 @@ class InvalidPdf(Exception):
     pass
 
 
-async def bounded_multipart(request: Request) -> AsyncIterator[bytes]:
-    size = 0
-    async for data in request.stream():
-        size += len(data)
-        if size > MAX_MULTIPART_BYTES:
-            raise InvalidPdf("PDF must be at most 20 MiB")
-        yield data
+class PdfMultipartParser(MultiPartParser):
+    def __init__(self, request: Request) -> None:
+        self.complete = False
+        super().__init__(request.headers, self.bounded_stream(request), max_files=1, max_fields=0)
+
+    def on_end(self) -> None:
+        self.complete = True
+
+    async def bounded_stream(self, request: Request) -> AsyncGenerator[bytes, None]:
+        size = 0
+        async for data in request.stream():
+            size += len(data)
+            if size > MAX_MULTIPART_BYTES:
+                raise InvalidPdf("PDF must be at most 20 MiB")
+            yield data
+        if not self.complete:
+            raise MultiPartException("Missing closing multipart boundary")
 
 
 async def extract_upload(request: Request) -> PdfExtractResponse:
@@ -54,9 +64,7 @@ async def extract_upload(request: Request) -> PdfExtractResponse:
     if content_type != b"multipart/form-data":
         raise InvalidPdf("Expected one multipart file field named file")
     try:
-        form = await MultiPartParser(
-            request.headers, bounded_multipart(request), max_files=1, max_fields=0,
-        ).parse()
+        form = await PdfMultipartParser(request).parse()
     except (MultiPartException, ClientDisconnect):
         raise InvalidPdf("Expected one multipart file field named file") from None
     try:

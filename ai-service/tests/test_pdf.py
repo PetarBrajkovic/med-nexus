@@ -153,6 +153,21 @@ def test_rejects_missing_or_malformed_multipart(client, kwargs):
     assert response.json() == {"detail": "Expected one multipart file field named file"}
 
 
+def test_rejects_truncated_multipart_after_readable_pdf(client):
+    response = client.post(
+        "/pdf/extract",
+        content=(
+            b'--upload\r\nContent-Disposition: form-data; name="file"; filename="paper.pdf"\r\n'
+            b"Content-Type: application/pdf\r\n\r\n"
+            + pdf_bytes(text("Example"))
+            + b"\r\n--upload\r\n"
+        ),
+        headers={"Content-Type": "multipart/form-data; boundary=upload"},
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Expected one multipart file field named file"}
+
+
 @pytest.mark.parametrize("name, mime, expected", [
     ("paper.txt", "application/pdf", 200),
     ("paper.PDF", None, 200),
