@@ -22,14 +22,20 @@ const LIMIT: usize = 20_971_520;
 const BOUNDARY: &str = "test-boundary";
 
 const CATALOG: &str = "<< /Type /Catalog /Pages 2 0 R >>";
+const PAGES: &str = "<< /Type /Pages /Count 1 /Kids [3 0 R] >>";
 const CONTENTS: &str = "<< /Length 37 >>\nstream\nBT /F1 12 Tf 10 10 Td (Example) Tj ET\nendstream";
 
-fn sample_pdf_objects(version: &str, catalog: &str, contents: &str) -> (Vec<u8>, Vec<usize>) {
+fn sample_pdf_objects(
+    version: &str,
+    catalog: &str,
+    pages: &str,
+    contents: &str,
+) -> (Vec<u8>, Vec<usize>) {
     let mut pdf = format!("%PDF-{version}\n").into_bytes();
     let mut offsets = Vec::new();
     for (index, content) in [
         catalog,
-        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        pages,
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
         contents,
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
@@ -41,11 +47,11 @@ fn sample_pdf_objects(version: &str, catalog: &str, contents: &str) -> (Vec<u8>,
 }
 
 fn sample_pdf(target_len: Option<usize>) -> Vec<u8> {
-    classic_pdf(CATALOG, CONTENTS, target_len)
+    classic_pdf(CATALOG, PAGES, CONTENTS, target_len)
 }
 
-fn classic_pdf(catalog: &str, contents: &str, target_len: Option<usize>) -> Vec<u8> {
-    let (mut pdf, offsets) = sample_pdf_objects("1.4", catalog, contents);
+fn classic_pdf(catalog: &str, pages: &str, contents: &str, target_len: Option<usize>) -> Vec<u8> {
+    let (mut pdf, offsets) = sample_pdf_objects("1.4", catalog, pages, contents);
     let mut xref = b"xref\n0 6\n0000000000 65535 f \n".to_vec();
     for offset in offsets {
         writeln!(xref, "{offset:010} 00000 n ").unwrap();
@@ -266,7 +272,7 @@ async fn invalid_trailer_or_catalog_never_writes(pool: MySqlPool) {
 #[sqlx::test]
 async fn catalog_with_missing_page_tree_never_writes(pool: MySqlPool) {
     let temp = TempDir::new().unwrap();
-    let file = classic_pdf("<< /Type /Catalog /Pages 6 0 R >>", CONTENTS, None);
+    let file = classic_pdf("<< /Type /Catalog /Pages 6 0 R >>", PAGES, CONTENTS, None);
     let result = upload(
         router(&pool, temp.path()),
         pdf_part(&file),
@@ -279,10 +285,37 @@ async fn catalog_with_missing_page_tree_never_writes(pool: MySqlPool) {
 }
 
 #[sqlx::test]
+async fn malformed_page_tree_root_never_writes(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    for pages in [
+        "<< /Type /Pages >>",
+        "<< /Type /Pages /Count 1 >>",
+        "<< /Type /Pages /Kids [3 0 R] >>",
+        "<< /Type /Pages /Count (1) /Kids [3 0 R] >>",
+        "<< /Type /Pages /Count 0 /Kids [3 0 R] >>",
+        "<< /Type /Pages /Count -1 /Kids [3 0 R] >>",
+        "<< /Type /Pages /Count 1 /Kids /Invalid >>",
+        "<< /Type /Pages /Count 1 /Kids [] >>",
+    ] {
+        let file = classic_pdf(CATALOG, pages, CONTENTS, None);
+        let result = upload(
+            router(&pool, temp.path()),
+            pdf_part(&file),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert_eq!(result["error"]["code"], "bad_request", "{pages}");
+    }
+    assert_counts(&pool, 0).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[sqlx::test]
 async fn page_content_is_not_decoded_at_upload(pool: MySqlPool) {
     let temp = TempDir::new().unwrap();
     let file = classic_pdf(
         CATALOG,
+        PAGES,
         "<< /Length 4 /Filter /FlateDecode >>\nstream\ndata\nendstream",
         None,
     );
@@ -303,7 +336,7 @@ async fn catalog_over_nesting_budget_never_writes(pool: MySqlPool) {
         "[".repeat(80),
         "]".repeat(80)
     );
-    let file = classic_pdf(&catalog, CONTENTS, None);
+    let file = classic_pdf(&catalog, PAGES, CONTENTS, None);
     let result = upload(
         router(&pool, temp.path()),
         pdf_part(&file),
@@ -316,7 +349,7 @@ async fn catalog_over_nesting_budget_never_writes(pool: MySqlPool) {
 }
 
 fn xref_stream_pdf(type_entry: &str) -> Vec<u8> {
-    let (mut file, mut offsets) = sample_pdf_objects("1.5", CATALOG, CONTENTS);
+    let (mut file, mut offsets) = sample_pdf_objects("1.5", CATALOG, PAGES, CONTENTS);
     let xref_offset = file.len();
     offsets.push(xref_offset);
     write!(
@@ -429,6 +462,44 @@ async fn attachment_disposition_never_writes(pool: MySqlPool) {
     assert_eq!(result["error"]["code"], "bad_request");
     assert_counts(&pool, 0).await;
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[sqlx::test]
+async fn last_content_disposition_controls_multipart_validation(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let file = sample_pdf(None);
+    let body = |first, last| {
+        let mut body = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: {first}; name=\"file\"; filename=\"sample.pdf\"\r\nContent-Disposition: {last}; name=\"file\"; filename=\"sample.pdf\"\r\nContent-Type: application/pdf\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(&file);
+        body.extend_from_slice(b"\r\n");
+        body
+    };
+
+    let result = upload(
+        router(&pool, temp.path()),
+        body("form-data", "attachment"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(result["error"]["code"], "bad_request");
+    assert_counts(&pool, 0).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+
+    let reply = upload(
+        router(&pool, temp.path()),
+        body("attachment", "form-data"),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let id = reply["document_id"].as_str().unwrap();
+    assert_eq!(
+        fs::read(temp.path().join(format!("{id}.pdf"))).unwrap(),
+        file
+    );
+    assert_counts(&pool, 1).await;
 }
 
 #[sqlx::test]

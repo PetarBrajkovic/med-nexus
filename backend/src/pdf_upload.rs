@@ -11,7 +11,7 @@ use axum::{
     routing::post,
 };
 use laminapdf_cos::{ByteSource, Document, Limits, OpenOptions};
-use laminapdf_syntax::{IndirectHead, Parser, Token};
+use laminapdf_syntax::{IndirectHead, Object, Parser, Token};
 use serde::Serialize;
 use sqlx::MySqlPool;
 use uuid::Uuid;
@@ -51,12 +51,12 @@ async fn upload(
         .await
         .map_err(multipart_error)?
         .ok_or_else(invalid_upload)?;
-    let mut dispositions = field.headers().get_all(header::CONTENT_DISPOSITION).iter();
-    let form_data = dispositions
-        .next()
+    let form_data = field
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
         .and_then(|value| value.as_bytes().split(|&b| b == b';').next())
         .is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"form-data"));
-    if !form_data || dispositions.next().is_some() {
+    if !form_data {
         return Err(invalid_upload());
     }
     let name = field
@@ -164,7 +164,15 @@ fn check_pdf_structure(bytes: Arc<Vec<u8>>) -> Option<()> {
         return None;
     }
     let pages = pdf.resolve(catalog.get("Pages")?.as_ref()?).ok()?;
-    (pages.as_dict()?.get_name("Type") == Some(b"Pages")).then_some(())
+    let Object::Dict(pages) = pages.as_ref() else {
+        return None;
+    };
+    if pages.get_name("Type") != Some(b"Pages") {
+        return None;
+    }
+    let count = pdf.deref(pages.get("Count")?).ok()?.as_int()?;
+    let kids = pdf.deref(pages.get("Kids")?).ok()?;
+    (count > 0 && !kids.as_array()?.is_empty()).then_some(())
 }
 
 fn final_xref(bytes: &[u8]) -> Option<&[u8]> {
