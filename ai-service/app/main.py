@@ -71,12 +71,8 @@ async def invalid_input(request: Request, exc: InvalidInput):
 
 
 @app.exception_handler(PubmedUnavailable)
-async def unavailable(request: Request, exc: PubmedUnavailable):
-    return JSONResponse({"detail": str(exc)}, status_code=503)
-
-
 @app.exception_handler(OllamaUnavailable)
-async def ollama_unavailable(request: Request, exc: OllamaUnavailable):
+async def unavailable(request: Request, exc: PubmedUnavailable | OllamaUnavailable):
     return JSONResponse({"detail": str(exc)}, status_code=503)
 
 

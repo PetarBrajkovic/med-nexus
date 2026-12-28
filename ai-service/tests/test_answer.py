@@ -238,6 +238,18 @@ def test_tokenizer_outage_blocks_generation_but_not_weak_abstention(service, mon
     generate.assert_not_awaited()
 
 
+def test_ollama_failure_has_service_error_shape(monkeypatch, tokenizer):
+    async def unavailable(self, request):
+        raise httpx.ConnectError("upstream diagnostics must not be forwarded")
+
+    monkeypatch.setattr("app.answer_tokenizer._tokenizer", tokenizer)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", unavailable)
+    with TestClient(app) as client:
+        response = post(client, use_retrieval=False)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Ollama unreachable"}
+
+
 def test_ollama_error_is_not_abstention(service):
     client, _, generate = service
     generate.side_effect = OllamaUnavailable("Ollama generation timed out")

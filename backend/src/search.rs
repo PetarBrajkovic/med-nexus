@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
@@ -40,11 +38,7 @@ pub(crate) async fn search(
 
     let chunks = state.python.search(&request).await?.chunks;
     let ids: Vec<_> = chunks.iter().map(|chunk| chunk.document_id).collect();
-    let documents: HashMap<_, _> = documents::evidence_metadata(&state.pool, &ids)
-        .await?
-        .into_iter()
-        .map(|doc| (doc.id, doc))
-        .collect();
+    let documents = documents::evidence_metadata(&state.pool, &ids).await?;
 
     let mut results = Vec::new();
     for chunk in chunks {
@@ -56,10 +50,7 @@ pub(crate) async fn search(
             document_id: doc.id,
             title: doc.title.clone(),
             pmid: doc.pmid.clone(),
-            url: doc
-                .pmid
-                .as_ref()
-                .map(|pmid| format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/")),
+            url: doc.pubmed_url(),
             journal: doc.journal.clone(),
             year: doc.year,
             text: chunk.text,

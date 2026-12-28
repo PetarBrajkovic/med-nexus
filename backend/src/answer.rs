@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use axum::{
     Json,
@@ -59,25 +59,17 @@ pub(crate) async fn answer(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let metadata: HashMap<_, _> = documents::evidence_metadata(&state.pool, &ids)
-        .await?
-        .into_iter()
-        .map(|doc| (doc.id, doc))
-        .collect();
+    let metadata = documents::evidence_metadata(&state.pool, &ids).await?;
     let mut citations = Vec::with_capacity(response.citations.len());
     for citation in response.citations {
         let doc = metadata
             .get(&citation.document_id)
             .ok_or(PythonError::InvalidAnswer("citation document is missing"))?;
-        let url = doc
-            .pmid
-            .as_ref()
-            .map(|pmid| format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/"));
         citations.push(EnrichedCitation {
             citation,
             title: doc.title.clone(),
             pmid: doc.pmid.clone(),
-            url,
+            url: doc.pubmed_url(),
         });
     }
 

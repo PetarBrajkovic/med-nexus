@@ -375,6 +375,16 @@ async fn answer_without_db(python_url: &str) -> AppState {
     state(pool, Path::new("."), python_url)
 }
 
+async fn reject_upstream_answer(upstream: Value) -> Value {
+    let python = MockServer::start().await;
+    mock_answer(&python, ResponseTemplate::new(200).set_body_json(upstream)).await;
+    ask(
+        answer_without_db(&python.uri()).await,
+        StatusCode::BAD_GATEWAY,
+    )
+    .await
+}
+
 fn error_body(code: &str, message: &str) -> Value {
     json!({"error":{"code":code,"message":message}})
 }
@@ -429,15 +439,9 @@ async fn answer_preserves_abstention_with_or_without_weak_chunks_without_mysql()
 
 #[tokio::test]
 async fn answer_rejects_abstention_without_an_explicit_answer() {
-    let python = MockServer::start().await;
     let mut upstream = abstained();
     upstream.as_object_mut().unwrap().remove("answer");
-    mock_answer(&python, ResponseTemplate::new(200).set_body_json(upstream)).await;
-    let result = ask(
-        answer_without_db(&python.uri()).await,
-        StatusCode::BAD_GATEWAY,
-    )
-    .await;
+    let result = reject_upstream_answer(upstream).await;
     assert_eq!(result, invalid_answer());
 }
 
@@ -455,13 +459,7 @@ async fn answer_rejects_positional_upstream_responses() {
             response["chunks"]
         ]),
     ] {
-        let python = MockServer::start().await;
-        mock_answer(&python, ResponseTemplate::new(200).set_body_json(upstream)).await;
-        let result = ask(
-            answer_without_db(&python.uri()).await,
-            StatusCode::BAD_GATEWAY,
-        )
-        .await;
+        let result = reject_upstream_answer(upstream).await;
         assert_eq!(result, invalid_answer());
     }
 }
@@ -479,13 +477,7 @@ async fn answer_rejects_positional_records_inside_upstream_objects() {
         ("finding", finding),
         ("citation", citation),
     ] {
-        let python = MockServer::start().await;
-        mock_answer(&python, ResponseTemplate::new(200).set_body_json(upstream)).await;
-        let result = ask(
-            answer_without_db(&python.uri()).await,
-            StatusCode::BAD_GATEWAY,
-        )
-        .await;
+        let result = reject_upstream_answer(upstream).await;
         assert_eq!(result, invalid_answer(), "{record}");
     }
 }
@@ -509,13 +501,7 @@ async fn answer_rejects_invalid_references_and_inconsistent_states_before_mysql(
         let mut upstream = answered();
         upstream["reason"] = Value::Null;
         *upstream.pointer_mut(pointer).unwrap() = value;
-        let python = MockServer::start().await;
-        mock_answer(&python, ResponseTemplate::new(200).set_body_json(upstream)).await;
-        let result = ask(
-            answer_without_db(&python.uri()).await,
-            StatusCode::BAD_GATEWAY,
-        )
-        .await;
+        let result = reject_upstream_answer(upstream).await;
         assert_eq!(result, invalid_answer(), "{pointer}");
     }
 }

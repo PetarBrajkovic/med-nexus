@@ -1,3 +1,5 @@
+import { apiError, isRecord, nullableText } from "./api";
+
 export type Evidence = {
   document_id: string;
   title: string;
@@ -16,16 +18,8 @@ export class SearchRequestError extends Error {
   }
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function nullableText(value: unknown) {
-  return value === null || typeof value === "string";
-}
-
 function isEvidence(value: unknown): value is Evidence {
-  return isObject(value)
+  return isRecord(value)
     && typeof value.document_id === "string"
     && typeof value.title === "string"
     && typeof value.text === "string"
@@ -46,13 +40,11 @@ export async function searchEvidence(query: string, signal: AbortSignal): Promis
   });
   const body: unknown = await response.json();
   if (!response.ok) {
-    if (isObject(body) && isObject(body.error) && typeof body.error.code === "string"
-        && typeof body.error.message === "string" && body.error.message.trim()) {
-      throw new SearchRequestError(body.error.code, body.error.message);
-    }
+    const error = apiError(body);
+    if (error) throw new SearchRequestError(error.code, error.message);
     throw new Error("Invalid search error response");
   }
-  if (!isObject(body) || !Array.isArray(body.results) || !body.results.every(isEvidence)) {
+  if (!isRecord(body) || !Array.isArray(body.results) || !body.results.every(isEvidence)) {
     throw new Error("Invalid search results");
   }
   return body.results;

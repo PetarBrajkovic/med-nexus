@@ -1,3 +1,5 @@
+import { apiError, isRecord, nullableText } from "./api";
+
 export type AnswerChunk = {
   document_id: string;
   chunk_index: number;
@@ -45,14 +47,6 @@ const ANSWER_DEADLINE_MS = 195_000;
 
 export class AnswerRequestError extends Error {}
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function nullableText(value: unknown) {
-  return value === null || typeof value === "string";
-}
-
 function hasChunkReference(value: Record<string, unknown>) {
   return typeof value.document_id === "string" && Number.isInteger(value.chunk_index);
 }
@@ -97,10 +91,8 @@ export async function requestAnswer(question: string, pageSignal: AbortSignal): 
     const body: unknown = await response.json();
     signal.throwIfAborted();
     if (!response.ok) {
-      if (isRecord(body) && isRecord(body.error) && typeof body.error.code === "string"
-          && typeof body.error.message === "string" && body.error.message.trim()) {
-        throw new AnswerRequestError(body.error.message);
-      }
+      const error = apiError(body);
+      if (error) throw new AnswerRequestError(error.message);
       throw new Error("Invalid answer error response");
     }
     if (!isAnswer(body)) throw new Error("Invalid answer response");

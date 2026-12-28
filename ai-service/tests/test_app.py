@@ -2,12 +2,11 @@ import asyncio
 
 import httpx
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.__main__ import bind_address
-from app.main import app, lifespan
-from app.ollama import MODEL, OllamaUnavailable
+from app.main import app
+from app.ollama import MODEL
 
 
 def test_binding(monkeypatch):
@@ -80,21 +79,3 @@ def test_health(monkeypatch, qdrant, version, catalog, expected):
         "ollama_model": MODEL,
         "ollama_model_ready": expected[2],
     }
-
-
-def test_ollama_failure_has_service_error_shape(monkeypatch):
-    async def unavailable(self, request):
-        raise httpx.ConnectError("upstream diagnostics must not be forwarded")
-
-    test_app = FastAPI(lifespan=lifespan)
-    test_app.add_exception_handler(OllamaUnavailable, app.exception_handlers[OllamaUnavailable])
-
-    @test_app.get("/test-generation")
-    async def generate():
-        return await test_app.state.ollama.generate("Synthetic prompt")
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", unavailable)
-    with TestClient(test_app) as client:
-        response = client.get("/test-generation")
-    assert response.status_code == 503
-    assert response.json() == {"detail": "Ollama unreachable"}

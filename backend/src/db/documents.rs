@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use sqlx::{MySqlPool, types::Json};
 use uuid::Uuid;
 
@@ -237,12 +239,20 @@ pub(crate) struct EvidenceMetadata {
     pub year: Option<u16>,
 }
 
+impl EvidenceMetadata {
+    pub(crate) fn pubmed_url(&self) -> Option<String> {
+        self.pmid
+            .as_ref()
+            .map(|pmid| format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/"))
+    }
+}
+
 pub(crate) async fn evidence_metadata(
     pool: &MySqlPool,
     ids: &[Uuid],
-) -> Result<Vec<EvidenceMetadata>, sqlx::Error> {
+) -> Result<HashMap<Uuid, EvidenceMetadata>, sqlx::Error> {
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(HashMap::new());
     }
     let mut query = sqlx::QueryBuilder::new(
         "SELECT id, title, pmid, journal, year FROM documents WHERE id IN (",
@@ -251,5 +261,10 @@ pub(crate) async fn evidence_metadata(
     for id in ids {
         list.push_bind(id);
     }
-    query.push(")").build_query_as().fetch_all(pool).await
+    let rows = query
+        .push(")")
+        .build_query_as::<EvidenceMetadata>()
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(|doc| (doc.id, doc)).collect())
 }
