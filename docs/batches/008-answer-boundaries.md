@@ -25,4 +25,6 @@ The initial review blocked on uncited findings and incomplete contract examples.
 
 The second review cleared both original findings. #69 `94bcb5b` fixes link rendering on browsers without `URL.parse`; the frontend rerun passed 38 tests and the production build. The regression simulates the missing API in jsdom.
 
-**Blocked pending recovery:** [#68 review follow-up](https://github.com/PetarBrajkovic/med-nexus/issues/68#issuecomment-8151947663). Require object-only question input and an explicit `answer: null` on upstream abstention. The Rust correction allowance is exhausted. Resume from `batch/008/68` at `9a32b9a` only with further authorization, then reintegrate, verify and review before approval.
+With explicit authorization for another correction, #68 `13ce4e9` addressed the [two remaining findings](https://github.com/PetarBrajkovic/med-nexus/issues/68#issuecomment-8151947663). The question must be a JSON object; a positional array returned 422 `bad_request` on the live stack and made no upstream request in the Wiremock test. Omitting `answer` now fails with 502 `ai_invalid_response` instead of becoming an abstention; an explicit null remains valid for abstention. Run `cargo test --test http answer_` to see both regressions.
+
+Final combined rerun: 203 passed (69 Rust, 96 Python, 38 Solid), Rust fmt, Clippy, locked build, frontend type check and production build passed. The isolated health, HTML, search and rejection checks passed again and disposable stores were removed.
