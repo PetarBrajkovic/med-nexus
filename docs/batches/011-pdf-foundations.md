@@ -3,11 +3,19 @@
 Base `31cb83e30ea824e54f3b34c6fb92e70b3035f2d6`. Included #73 `735b848`, #74
 `a4110a5`, #75 `99fb078`. None excluded. This is not yet a browser upload flow.
 
+Review corrections: #73 `0dee937` rejects multipart requests without a closing
+boundary; #74 `7710b55` rejects plain fields without a filename before storage.
+Both regressions reproduced before correction and now return 422. All suites
+and the live extraction check below were repeated on the combined fixes.
+
 ## Read in ingest order
 
 1. `frontend/src/UploadForm.tsx` and `upload.ts`: one nonempty PDF up to 20 MiB,
    shared visibility, no patient data. Keep the submit callback pending through
    polling, not just HTTP 202. Retry an eligible job by ID rather than resending bytes.
+   For #78, when the form accepts a `.pdf` with empty MIME, explicitly set the
+   part type to `application/pdf` instead of the browser's `application/octet-stream`.
+   Keep server byte checks and test this case from browser to Rust.
 2. `backend/src/pdf_upload.rs`, `migrations/0002_pdf_ingest.sql` and `src/db/pdf.rs`
    under `backend/`: screen the file, stage and publish by UUID, commit a queued
    job and pending document, return both IDs. Summary replacement is atomic.
@@ -24,12 +32,12 @@ Base `31cb83e30ea824e54f3b34c6fb92e70b3035f2d6`. Included #73 `735b848`, #74
 From the respective service directories, follow their READMEs for setup.
 
 - Python 3.14 venv, requirements, `pip check`, `python -m pytest -q` with
-  `QDRANT_TEST_URL` on disposable Qdrant: 163 passed. Live Uvicorn multipart
+  `QDRANT_TEST_URL` on disposable Qdrant: 164 passed. Live Uvicorn multipart
   test: 200 with blank page 2 and Methods on page 3; 422 for malformed,
   blank and encrypted inputs. Try `/pdf/extract` at `/docs` with a public PDF.
 - Rust with SQLX_OFFLINE=true and SQLx disposable MySQL grants: `cargo fmt --check`,
   `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`
-  passed (80 tests). `cargo test --test pdf_upload` demonstrates registration,
+  passed (81 tests). `cargo test --test pdf_upload` demonstrates registration,
   rollback and summary persistence. Production upload remains 404.
 - Frontend `npm ci`, `npm test` (64 passed), `npm exec -- tsc --noEmit` and
   `npm run build` passed. `npm test -- UploadForm.test.tsx` exercises the form.
