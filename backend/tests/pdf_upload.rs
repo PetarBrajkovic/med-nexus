@@ -191,6 +191,28 @@ async fn invalid_multipart_and_invalid_pdfs_never_write(pool: MySqlPool) {
 }
 
 #[sqlx::test]
+async fn pdf_typed_field_without_filename_never_writes(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let mut body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Type: application/pdf\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(&sample_pdf(None));
+    body.extend_from_slice(b"\r\n");
+
+    let result = upload(
+        router(&pool, temp.path()),
+        body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+
+    assert_eq!(result["error"]["code"], "bad_request");
+    assert_counts(&pool, 0).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[sqlx::test]
 async fn enforces_file_limit_separately_from_multipart_overhead(pool: MySqlPool) {
     let temp = TempDir::new().unwrap();
     let api = router(&pool, temp.path());
