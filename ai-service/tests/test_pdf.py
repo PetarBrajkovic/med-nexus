@@ -5,7 +5,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from pypdf.generic import DecodedStreamObject, DictionaryObject, IndirectObject, NameObject
 
 from app.main import app
 
@@ -142,6 +142,27 @@ def test_rejects_invalid_pdf_without_disclosing_input(client, caplog, data, deta
     assert response.status_code == 422
     assert response.json() == {"detail": detail}
     assert "private malformed bytes" not in caplog.text
+
+
+def malformed_page_content_reference_pdf() -> bytes:
+    writer = PdfWriter()
+    page = writer.add_blank_page(240, 200)
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject()})
+    page[NameObject("/Contents")] = IndirectObject(-1, 0, writer)
+    data = BytesIO()
+    writer.write(data)
+    payload = data.getvalue()
+    wrong_offset = payload.index(b"1 0 obj")
+    malformed_xref = f"\n-1 1\n{wrong_offset:010d} 00000 n \ntrailer\n".encode("ascii")
+    return payload.replace(b"\ntrailer\n", malformed_xref, 1)
+
+
+def test_rejects_malformed_page_content_reference_without_parser_traceback(client, caplog):
+    response = post_pdf(client, malformed_page_content_reference_pdf())
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+    assert not any(record.exc_info for record in caplog.records)
 
 
 @pytest.mark.parametrize("files", [
