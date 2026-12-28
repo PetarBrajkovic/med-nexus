@@ -2,16 +2,18 @@
 
 `tests/test_pdf.py` generates its own PDFs. It runs offline, including tests for
 an interior blank page, two columns, bookmarks, encrypted and image-only files,
-malformed input (including a broken page content reference and a corrupt
-Flate stream after a readable page), duplicate multipart dispositions, and the
-exact 20,971,520-byte file limit. No patient data or article PDFs are stored here.
+malformed input (including a skipped page-tree entry, incorrect subtree count,
+a broken page content reference and corrupt Flate, ASCIIHex and RunLength
+streams after a readable page), invalid multipart dispositions, and the exact
+20,971,520-byte file limit. No patient data or article PDFs are stored here.
 
 ## Checks with published PDFs
 
 These publisher PDFs are [Creative Commons Attribution](https://plos.org/open-science/open-access/)
 articles, not scans or clinical uploads. Use the publisher's **Download PDF**
-link. From `ai-service/`, run `AI_PORT=18173 .venv/Scripts/python -m app` against an
-isolated Qdrant, open `http://127.0.0.1:18173/docs`, and upload each file through
+link. From `ai-service/`, run `AI_PORT=18173 .venv/Scripts/python -m app` with
+`QDRANT_URL` set to an isolated instance or an unused loopback port (PDF extraction
+does not need Qdrant). Open `http://127.0.0.1:18173/docs`, and upload each file through
 `POST /pdf/extract`. Compare response page numbers and heading text against the
 download, not the printed page labels. Do not use private uploads for this check.
 
@@ -31,7 +33,9 @@ were not changed.
 - Treat a `422` from `/pdf/extract` as non-retryable for the same upload.
   Replace the invalid, encrypted or textless file rather than resubmitting
   unchanged bytes. Unreadable page content fails the entire upload instead of
-  returning partial evidence. Malformed bookmarks alone do not fail extraction;
+  returning partial evidence. The page tree is checked before assigning page
+  numbers: skipped or repeated entries and inconsistent subtree counts fail
+  the document. Malformed bookmarks alone do not fail extraction;
   use the page text when usable headings are absent.
 - `pages` is the authoritative citation input: 1-based PDF positions, in file
   order, including blank or image-only pages as empty text when other pages
@@ -53,9 +57,10 @@ were not changed.
   and tables, equations, ligatures and custom fonts can extract poorly. There
   is no OCR, column reconstruction or guessing of headings from font size.
   Strict parsing can reject damaged PDF files a viewer manages to open. The
-  extractor requires a complete Flate stream in page `/Contents` (including
-  content arrays and filter chains) and permits whitespace after its compressed
-  data. Flate output is capped at 75,000,000 bytes per stream filter; this does
-  not cap total memory or CPU across a document. This is not a full PDF validator:
-  embedded resources such as form XObjects and fonts still use pypdf's
-  best-effort extraction.
+  extractor accepts unfiltered page `/Contents`, complete Flate or ASCIIHex
+  streams, or ASCIIHex followed by Flate. Other filters, orders, nonempty
+  decode parameters and invalid content array entries fail the upload. PDF
+  whitespace after an encoded stream is allowed. Flate output is capped at
+  75,000,000 bytes per stream; this does not cap total memory or CPU across a
+  document. This is not a full PDF validator: embedded resources such as form
+  XObjects and fonts still use pypdf's best-effort extraction.

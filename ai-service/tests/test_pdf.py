@@ -7,7 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
 from pypdf.generic import (
-    ArrayObject, DecodedStreamObject, DictionaryObject, EncodedStreamObject, IndirectObject, NameObject,
+    ArrayObject, DecodedStreamObject, DictionaryObject, EncodedStreamObject, IndirectObject,
+    NameObject, NullObject, NumberObject,
 )
 
 from app.main import app
@@ -91,6 +92,50 @@ def test_extracts_headings_and_preserves_page_provenance(client):
     }
 
 
+@pytest.mark.parametrize("declared_count", [2, 1])
+def test_rejects_skipped_page_tree_entry_without_renumbering(client, caplog, declared_count):
+    writer = PdfWriter(clone_from=BytesIO(pdf_bytes(b"", text("Actual second page"))))
+    tree = writer.root_object["/Pages"]
+    tree["/Kids"][0] = NullObject()
+    tree[NameObject("/Count")] = NumberObject(declared_count)
+    data = BytesIO()
+    writer.write(data)
+
+    response = post_pdf(client, data.getvalue())
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+    assert not any(record.exc_info for record in caplog.records)
+
+
+@pytest.mark.parametrize("branch_count, expected", [(1, 200), (2, 422)])
+def test_nested_page_tree_checks_subtree_count(client, branch_count, expected):
+    writer = PdfWriter(clone_from=BytesIO(pdf_bytes(text("First page"), text("Second page"))))
+    root = writer.root_object["/Pages"]
+    kids = root["/Kids"]
+    first = kids[0]
+    branch = writer._add_object(DictionaryObject({
+        NameObject("/Type"): NameObject("/Pages"),
+        NameObject("/Kids"): ArrayObject([first]),
+        NameObject("/Count"): NumberObject(branch_count),
+        NameObject("/Parent"): root.indirect_reference,
+    }))
+    first.get_object()[NameObject("/Parent")] = branch
+    kids[0] = branch
+    data = BytesIO()
+    writer.write(data)
+
+    response = post_pdf(client, data.getvalue())
+    assert response.status_code == expected
+    if expected == 200:
+        assert response.json() == {
+            "page_count": 2,
+            "pages": [{"page": 1, "text": "First page"}, {"page": 2, "text": "Second page"}],
+            "sections": [],
+        }
+    else:
+        assert response.json() == {"detail": "Unreadable PDF"}
+
+
 def flate_stream(data: bytes, *, hex_encoded: bool = False) -> EncodedStreamObject:
     stream = EncodedStreamObject()
     flate = NameObject("/FlateDecode")
@@ -109,13 +154,28 @@ def flate_stream(data: bytes, *, hex_encoded: bool = False) -> EncodedStreamObje
     ArrayObject([flate_stream(compress(b"q Q")), flate_stream(b"private corrupt stream")]),
     flate_stream(b"private corrupt stream", hex_encoded=True),
     flate_stream(b""),
-], ids=["bad-header", "truncated", "array", "filter-chain", "empty-encoded-bytes"])
+    ArrayObject([flate_stream(compress(b"q Q")), NullObject()]),
+], ids=["bad-header", "truncated", "array", "filter-chain", "empty-encoded-bytes", "null-array-entry"])
 def test_corrupt_page_content_is_not_reported_as_blank_or_partial(client, caplog, page):
     response = post_pdf(client, pdf_bytes(text("Readable page"), page))
     assert response.status_code == 422
     assert response.json() == {"detail": "Unreadable PDF"}
     assert "private corrupt stream" not in caplog.text
     assert not any(record.exc_info for record in caplog.records)
+
+
+@pytest.mark.parametrize("filter_name, data", [
+    ("/RunLengthDecode", b"\x05"),
+    ("/ASCIIHexDecode", b"2020"),
+], ids=["truncated-run-length", "missing-hex-terminator"])
+def test_rejects_corrupt_non_flate_content_after_readable_page(client, filter_name, data):
+    stream = EncodedStreamObject()
+    stream[NameObject("/Filter")] = NameObject(filter_name)
+    stream._data = data
+
+    response = post_pdf(client, pdf_bytes(text("Readable page"), stream))
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
 
 
 def test_rejects_page_content_that_exceeds_the_inflate_limit(client):
@@ -296,6 +356,7 @@ def test_rejects_truncated_multipart_after_readable_pdf(client):
 @pytest.mark.parametrize("name, mime, expected", [
     ("paper.txt", "application/pdf", 200),
     ("paper.PDF", None, 200),
+    (".pdf", None, 200),
     ("paper.txt", None, 422),
     ("paper.pdf", "application/octet-stream", 422),
 ])
