@@ -1,0 +1,14 @@
+.answer-panel a {
+  color: #00685e;
+}
+
+.answer-panel .answer-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.answer-panel a:focus-visible,
+.answer-panel h3[tabindex]:focus {
+  outline: 2px solid #00685e;
+  outline-offset: 3px;
+}
