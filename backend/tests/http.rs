@@ -198,9 +198,18 @@ async fn search(pool: MySqlPool, python: &MockServer, body: Value, expected: Sta
 }
 
 async fn post_json(state: AppState, uri: &str, body: Value, expected: StatusCode) -> Value {
+    post_json_text(state, uri, body.to_string(), expected).await
+}
+
+async fn post_json_text(
+    state: AppState,
+    uri: &str,
+    body: impl Into<Body>,
+    expected: StatusCode,
+) -> Value {
     let request = Request::post(uri)
         .header(CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
+        .body(body.into())
         .unwrap();
     let response = app(state).oneshot(request).await.unwrap();
     assert_eq!(response.status(), expected);
@@ -419,6 +428,20 @@ async fn answer_preserves_abstention_with_or_without_weak_chunks_without_mysql()
 }
 
 #[tokio::test]
+async fn answer_rejects_abstention_without_an_explicit_answer() {
+    let python = MockServer::start().await;
+    let mut upstream = abstained();
+    upstream.as_object_mut().unwrap().remove("answer");
+    mock_answer(&python, ResponseTemplate::new(200).set_body_json(upstream)).await;
+    let result = ask(
+        answer_without_db(&python.uri()).await,
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
+    assert_eq!(result, invalid_answer());
+}
+
+#[tokio::test]
 async fn answer_rejects_invalid_references_and_inconsistent_states_before_mysql() {
     for (pointer, value) in [
         ("/abstained", json!(true)),
@@ -470,17 +493,19 @@ async fn answer_does_not_return_partial_evidence_when_a_cited_document_is_missin
 }
 
 #[tokio::test]
-async fn answer_only_accepts_a_nonblank_question() {
+async fn answer_only_accepts_an_object_with_one_nonblank_question() {
     let python = MockServer::start().await;
     for body in [
-        json!({}),
-        json!({"question":" \t"}),
-        json!({"question":42}),
-        json!({"question":QUESTION,"top_k":8}),
-        json!({"question":QUESTION,"use_retrieval":false}),
-        json!({"question":QUESTION,"decision":true}),
+        r#"{}"#,
+        r#"{"question":" \t"}"#,
+        r#"{"question":42}"#,
+        r#"{"question":"Trial?","top_k":8}"#,
+        r#"{"question":"Trial?","use_retrieval":false}"#,
+        r#"{"question":"Trial?","decision":true}"#,
+        r#"{"question":"Trial?","question":"Sleep?"}"#,
+        r#"["What did the trial measure?"]"#,
     ] {
-        let result = post_json(
+        let result = post_json_text(
             answer_without_db(&python.uri()).await,
             "/api/answer",
             body,

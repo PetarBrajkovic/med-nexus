@@ -113,6 +113,7 @@ pub(super) struct AnswerRequest<'a> {
 pub struct AnswerResponse {
     pub abstained: bool,
     pub reason: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub answer: Option<String>,
     pub key_findings: Vec<KeyFinding>,
     pub citations: Vec<Citation>,
