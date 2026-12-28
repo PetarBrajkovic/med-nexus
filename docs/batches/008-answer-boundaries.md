@@ -27,4 +27,6 @@ The second review cleared both original findings. #69 `94bcb5b` fixes link rende
 
 With explicit authorization for another correction, #68 `13ce4e9` addressed the [two remaining findings](https://github.com/PetarBrajkovic/med-nexus/issues/68#issuecomment-8151947663). The question must be a JSON object; a positional array returned 422 `bad_request` on the live stack and made no upstream request in the Wiremock test. Omitting `answer` now fails with 502 `ai_invalid_response` instead of becoming an abstention; an explicit null remains valid for abstention. Run `cargo test --test http answer_` to see both regressions.
 
-Final combined rerun: 203 passed (69 Rust, 96 Python, 38 Solid), Rust fmt, Clippy, locked build, frontend type check and production build passed. The isolated health, HTML, search and rejection checks passed again and disposable stores were removed.
+After the next review, the owner authorized #68 `bb46c78`. Rust now requires objects for the upstream answer and its individual findings, citations and chunks, without changing search decoding. Wiremock regressions verify that positional arrays and blank finding text return 502 `ai_invalid_response`, while explicit-null abstentions still succeed.
+
+Final combined rerun: 205 passed (71 Rust, 96 Python, 38 Solid), Rust fmt, Clippy, locked build, frontend type check and production build passed. The isolated health, HTML, search and rejection checks passed again and disposable stores were removed.
