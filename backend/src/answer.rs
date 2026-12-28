@@ -14,9 +14,9 @@ use crate::{
 };
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Question {
-    question: String,
+#[serde(untagged, deny_unknown_fields, expecting = "a question object")]
+pub(crate) enum Question {
+    Object { question: String },
 }
 
 #[derive(Serialize)]
@@ -43,12 +43,13 @@ pub(crate) async fn answer(
     State(state): State<AppState>,
     body: Result<Json<Question>, JsonRejection>,
 ) -> Result<Json<Answer>, AppError> {
-    let Json(request) = body.map_err(|error| AppError::BadRequest(error.to_string()))?;
-    if request.question.trim().is_empty() {
+    let Json(Question::Object { question }) =
+        body.map_err(|error| AppError::BadRequest(error.to_string()))?;
+    if question.trim().is_empty() {
         return Err(AppError::BadRequest("expected a question".into()));
     }
 
-    let response = state.python.answer(&request.question).await?;
+    let response = state.python.answer(&question).await?;
     validate(&response)?;
 
     let ids: Vec<_> = response
