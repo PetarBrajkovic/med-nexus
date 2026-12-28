@@ -1,4 +1,4 @@
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{fs, net::TcpListener, path::Path, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, to_bytes},
@@ -188,14 +188,21 @@ async fn missing_spa_path_serves_index() {
 }
 
 async fn search(pool: MySqlPool, python: &MockServer, body: Value, expected: StatusCode) -> Value {
-    let request = Request::post("/api/search")
+    post_json(
+        state(pool, Path::new("."), &python.uri()),
+        "/api/search",
+        body,
+        expected,
+    )
+    .await
+}
+
+async fn post_json(state: AppState, uri: &str, body: Value, expected: StatusCode) -> Value {
+    let request = Request::post(uri)
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let response = app(state(pool, Path::new("."), &python.uri()))
-        .oneshot(request)
-        .await
-        .unwrap();
+    let response = app(state).oneshot(request).await.unwrap();
     assert_eq!(response.status(), expected);
     assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
     serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
@@ -306,5 +313,241 @@ async fn search_returns_browser_error_without_python_detail() {
     assert_eq!(
         response,
         json!({"error":{"code":"ai_failure","message":"The AI service could not complete the request."}})
+    );
+}
+
+const QUESTION: &str = "What did the trial measure?";
+const TRIAL: &str = "6f1c2a9e-4702-4a8f-a650-a61b84d36d5b";
+const PDF: &str = "0b7e0000-0000-4000-8000-000000000000";
+
+fn answered() -> Value {
+    json!({
+        "abstained": false,
+        "answer": "The trial measured sleep [1]. Sleep was recorded daily [1][2].",
+        "key_findings": [{"text":"Daily sleep records", "citations":[1, 2]}],
+        "citations": [
+            {"marker":2, "document_id":PDF, "chunk_index":3},
+            {"marker":1, "document_id":TRIAL, "chunk_index":3}
+        ],
+        "chunks": [
+            {"document_id":TRIAL,"chunk_index":0,"text":"Trial introduction.","page":null,"section":"Intro","score":0.90},
+            {"document_id":TRIAL,"chunk_index":3,"text":"  Sleep was recorded daily.\n", "page":null,"section":"Abstract","score":0.87},
+            {"document_id":PDF,"chunk_index":3,"text":"Schedule for recording sleep.","page":7,"section":null,"score":0.80}
+        ]
+    })
+}
+
+fn abstained() -> Value {
+    json!({
+        "abstained": true, "reason":"insufficient_evidence", "answer":null,
+        "key_findings":[], "citations":[], "chunks":[]
+    })
+}
+
+async fn mock_answer(python: &MockServer, response: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path("/answer"))
+        .and(body_json(
+            json!({"question": QUESTION, "top_k": 8, "use_retrieval": true}),
+        ))
+        .respond_with(response)
+        .expect(1)
+        .mount(python)
+        .await;
+}
+
+async fn ask(state: AppState, expected: StatusCode) -> Value {
+    post_json(state, "/api/answer", json!({"question":QUESTION}), expected).await
+}
+
+async fn answer_without_db(python_url: &str) -> AppState {
+    let pool = unreachable_pool();
+    pool.close().await;
+    state(pool, Path::new("."), python_url)
+}
+
+fn error_body(code: &str, message: &str) -> Value {
+    json!({"error":{"code":code,"message":message}})
+}
+
+fn invalid_answer() -> Value {
+    error_body(
+        "ai_invalid_response",
+        "The AI service did not return a valid response.",
+    )
+}
+
+#[sqlx::test]
+async fn answer_enriches_citations_by_document_and_preserves_original_chunks(pool: MySqlPool) {
+    sqlx::query(
+        "INSERT INTO documents (id, source, title, status, pmid) VALUES
+         (?, 'pubmed', 'Example trial', 'indexed', '123'),
+         (?, 'pdf', 'Sleep guide', 'indexed', NULL)",
+    )
+    .bind(Uuid::parse_str(TRIAL).unwrap())
+    .bind(Uuid::parse_str(PDF).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let python = MockServer::start().await;
+    let mut expected = answered();
+    mock_answer(&python, ResponseTemplate::new(200).set_body_json(&expected)).await;
+    expected["citations"] = json!([
+        {"marker":2, "document_id":PDF, "chunk_index":3,
+         "title":"Sleep guide", "pmid":null, "url":null},
+        {"marker":1, "document_id":TRIAL, "chunk_index":3,
+         "title":"Example trial", "pmid":"123", "url":"https://pubmed.ncbi.nlm.nih.gov/123/"}
+    ]);
+    let result = ask(state(pool, Path::new("."), &python.uri()), StatusCode::OK).await;
+    assert_eq!(result, expected);
+}
+
+#[tokio::test]
+async fn answer_preserves_abstention_with_or_without_weak_chunks_without_mysql() {
+    let empty = abstained();
+    let mut weak = abstained();
+    weak["chunks"] = json!([
+        {"document_id":TRIAL,"chunk_index":7,"text":"Original weak evidence.","page":2,"section":null,"score":0.08}
+    ]);
+    for expected in [empty, weak] {
+        let python = MockServer::start().await;
+        mock_answer(&python, ResponseTemplate::new(200).set_body_json(&expected)).await;
+        let result = ask(answer_without_db(&python.uri()).await, StatusCode::OK).await;
+        assert_eq!(result, expected);
+    }
+}
+
+#[tokio::test]
+async fn answer_rejects_invalid_references_and_inconsistent_states_before_mysql() {
+    for (pointer, value) in [
+        ("/abstained", json!(true)),
+        ("/reason", json!("insufficient_evidence")),
+        ("/citations/0/chunk_index", json!(0)),
+        ("/citations/0/marker", json!(1)),
+        ("/citations/0/marker", json!(0)),
+        ("/chunks/0/chunk_index", json!(3)),
+        ("/answer", json!("The study measured sleep [99].")),
+        ("/answer", json!("The study measured sleep.")),
+        ("/key_findings/0/citations/0", json!(99)),
+    ] {
+        let mut upstream = answered();
+        upstream["reason"] = Value::Null;
+        *upstream.pointer_mut(pointer).unwrap() = value;
+        let python = MockServer::start().await;
+        mock_answer(&python, ResponseTemplate::new(200).set_body_json(upstream)).await;
+        let result = ask(
+            answer_without_db(&python.uri()).await,
+            StatusCode::BAD_GATEWAY,
+        )
+        .await;
+        assert_eq!(result, invalid_answer(), "{pointer}");
+    }
+}
+
+#[sqlx::test]
+async fn answer_does_not_return_partial_evidence_when_a_cited_document_is_missing(pool: MySqlPool) {
+    sqlx::query(
+        "INSERT INTO documents (id, source, title, status) VALUES (?, 'pdf', 'Sleep guide', 'indexed')",
+    )
+    .bind(Uuid::parse_str(PDF).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let python = MockServer::start().await;
+    mock_answer(
+        &python,
+        ResponseTemplate::new(200).set_body_json(answered()),
+    )
+    .await;
+    let result = ask(
+        state(pool, Path::new("."), &python.uri()),
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
+    assert_eq!(result, invalid_answer());
+}
+
+#[tokio::test]
+async fn answer_only_accepts_a_nonblank_question() {
+    let python = MockServer::start().await;
+    for body in [
+        json!({}),
+        json!({"question":" \t"}),
+        json!({"question":42}),
+        json!({"question":QUESTION,"top_k":8}),
+        json!({"question":QUESTION,"use_retrieval":false}),
+        json!({"question":QUESTION,"decision":true}),
+    ] {
+        let result = post_json(
+            answer_without_db(&python.uri()).await,
+            "/api/answer",
+            body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert_eq!(result, error_body("bad_request", "Invalid request."));
+    }
+    assert!(python.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn answer_translates_upstream_failures_without_detail_or_abstention() {
+    for (status, public_status, expected) in [
+        (
+            422,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            error_body("ai_rejected", "The AI service rejected the request."),
+        ),
+        (
+            503,
+            StatusCode::BAD_GATEWAY,
+            error_body(
+                "ai_failure",
+                "The AI service could not complete the request.",
+            ),
+        ),
+        (200, StatusCode::BAD_GATEWAY, invalid_answer()),
+    ] {
+        let python = MockServer::start().await;
+        mock_answer(
+            &python,
+            ResponseTemplate::new(status).set_body_json(json!({"detail":"private"})),
+        )
+        .await;
+        assert_eq!(
+            ask(answer_without_db(&python.uri()).await, public_status).await,
+            expected
+        );
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    assert_eq!(
+        ask(
+            answer_without_db(&format!("http://{addr}")).await,
+            StatusCode::BAD_GATEWAY
+        )
+        .await,
+        error_body("ai_unavailable", "The AI service is not responding.")
+    );
+}
+
+#[tokio::test]
+async fn answer_translates_upstream_timeout() {
+    let python = MockServer::start().await;
+    mock_answer(
+        &python,
+        ResponseTemplate::new(200)
+            .set_body_json(abstained())
+            .set_delay(Duration::from_secs(3)),
+    )
+    .await;
+    let mut state = answer_without_db(&python.uri()).await;
+    state.python = PythonClient::with_timeout(&python.uri(), Duration::from_millis(400)).unwrap();
+    assert_eq!(
+        ask(state, StatusCode::GATEWAY_TIMEOUT).await,
+        error_body("ai_timeout", "The AI service took too long to respond.")
     );
 }

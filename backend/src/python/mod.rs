@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use contract::*;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone)]
 pub struct PythonClient {
     http: Client,
     base: String,
+    answer_timeout: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +35,8 @@ pub enum PythonError {
     Unavailable(#[source] reqwest::Error),
     #[error("invalid response from Python")]
     InvalidResponse(#[source] reqwest::Error),
+    #[error("invalid answer from Python: {0}")]
+    InvalidAnswer(&'static str),
     #[error("Python call {endpoint} returned {status}")]
     Http {
         endpoint: String,
@@ -60,10 +64,18 @@ struct ErrorBody {
 
 impl PythonClient {
     pub fn new(base: &str) -> Result<Self, ClientConfigError> {
-        Self::with_timeout(base, CALL_TIMEOUT)
+        Self::with_timeouts(base, CALL_TIMEOUT, ANSWER_TIMEOUT)
     }
 
     pub fn with_timeout(base: &str, timeout: Duration) -> Result<Self, ClientConfigError> {
+        Self::with_timeouts(base, timeout, timeout)
+    }
+
+    fn with_timeouts(
+        base: &str,
+        timeout: Duration,
+        answer_timeout: Duration,
+    ) -> Result<Self, ClientConfigError> {
         let base = Url::parse(base).map_err(|_| ClientConfigError::InvalidBase)?;
         if !matches!(base.scheme(), "http" | "https")
             || base.host().is_none()
@@ -83,6 +95,7 @@ impl PythonClient {
         Ok(Self {
             http,
             base: base.as_str().trim_end_matches('/').to_owned(),
+            answer_timeout,
         })
     }
 
@@ -108,6 +121,19 @@ impl PythonClient {
 
     pub async fn search(&self, request: &SearchRequest) -> Result<SearchResponse, PythonError> {
         self.post("/search", request).await
+    }
+
+    pub async fn answer(&self, question: &str) -> Result<AnswerResponse, PythonError> {
+        let request = self
+            .http
+            .post(format!("{}/answer", self.base))
+            .timeout(self.answer_timeout)
+            .json(&AnswerRequest {
+                question,
+                top_k: 8,
+                use_retrieval: true,
+            });
+        self.send(request).await
     }
 
     async fn post<T: DeserializeOwned>(
@@ -137,5 +163,49 @@ impl PythonClient {
             status,
             detail,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    #[tokio::test]
+    async fn only_answer_uses_the_extended_deadline() {
+        let server = MockServer::start().await;
+        for (endpoint, body) in [
+            ("/search", serde_json::json!({"chunks": []})),
+            (
+                "/answer",
+                serde_json::json!({
+                    "abstained": true, "reason": "insufficient_evidence", "answer": null,
+                    "key_findings": [], "citations": [], "chunks": []
+                }),
+            ),
+        ] {
+            Mock::given(path(endpoint))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(body)
+                        .set_delay(Duration::from_millis(700)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let ai = PythonClient::with_timeouts(
+            &server.uri(),
+            Duration::from_millis(400),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let request = SearchRequest {
+            query: "trial".into(),
+            top_k: 8,
+        };
+        let (search, answer) = tokio::join!(ai.search(&request), ai.answer("trial"));
+        assert!(matches!(search, Err(PythonError::Timeout(_))));
+        assert!(answer.unwrap().abstained);
     }
 }

@@ -58,7 +58,7 @@ impl IntoResponse for AppError {
                 )
             }
             Self::Ai(error) => {
-                tracing::warn!(?error, "Python call failed");
+                tracing::warn!(%error, "Python call failed");
                 match error {
                     PythonError::Timeout(_) => (
                         StatusCode::GATEWAY_TIMEOUT,
@@ -80,7 +80,7 @@ impl IntoResponse for AppError {
                         "ai_failure",
                         "The AI service could not complete the request.",
                     ),
-                    PythonError::InvalidResponse(_) => (
+                    PythonError::InvalidResponse(_) | PythonError::InvalidAnswer(_) => (
                         StatusCode::BAD_GATEWAY,
                         "ai_invalid_response",
                         "The AI service did not return a valid response.",
