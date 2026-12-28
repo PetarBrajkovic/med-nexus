@@ -254,6 +254,95 @@ def test_rejects_page_content_that_exceeds_the_inflate_limit(client):
     assert response.json() == {"detail": "Unreadable PDF"}
 
 
+def form_pdf(*data: bytes, calls: bytes = b"/Fm Do", cyclic: bool = False) -> bytes:
+    writer = PdfWriter(clone_from=BytesIO(pdf_bytes(text("Readable page"), calls, b"")))
+    resources = writer.pages[1]["/Resources"]
+    fonts = resources["/Font"]
+    forms = []
+    for content in data:
+        form = flate_stream(content)
+        form.update({
+            NameObject("/Type"): NameObject("/XObject"),
+            NameObject("/Subtype"): NameObject("/Form"),
+            NameObject("/BBox"): ArrayObject(NumberObject(n) for n in (0, 0, 240, 200)),
+            NameObject("/Resources"): DictionaryObject({NameObject("/Font"): fonts}),
+        })
+        forms.append(writer._add_object(form))
+    children = forms[1:] + (forms[:1] if cyclic else [])
+    for parent, child in zip(forms, children):
+        parent.get_object()["/Resources"][NameObject("/XObject")] = DictionaryObject({
+            NameObject("/Fm"): child,
+        })
+    resources[NameObject("/XObject")] = DictionaryObject({
+        NameObject("/Fm"): forms[0],
+    })
+    out = BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_corrupt_invoked_form_is_not_reported_as_blank(client, caplog, nested):
+    wrappers = [compress(b"/Fm Do")] if nested else []
+    content = compress(text("Form text"))
+    response = post_pdf(client, form_pdf(*wrappers, content))
+    assert response.status_code == 200
+    assert response.json() == {
+        "page_count": 3,
+        "pages": [{"page": 1, "text": "Readable page"}, {"page": 2, "text": "Form text"}, {"page": 3, "text": ""}],
+        "sections": [],
+    }
+
+    for corrupt in (b"private corrupt form", content[:-4]):
+        response = post_pdf(client, form_pdf(*wrappers, corrupt))
+        assert response.status_code == 422
+        assert response.json() == {"detail": "Unreadable PDF"}
+    assert "private corrupt form" not in caplog.text
+    assert not any(record.exc_info for record in caplog.records)
+
+
+def test_ignores_corrupt_uninvoked_form(client):
+    response = post_pdf(client, form_pdf(b"corrupt unused form", calls=b"q Q"))
+    assert response.status_code == 200
+    assert response.json()["pages"] == [
+        {"page": 1, "text": "Readable page"}, {"page": 2, "text": ""}, {"page": 3, "text": ""},
+    ]
+
+
+def test_rejects_cyclic_invoked_form(client):
+    response = post_pdf(client, form_pdf(compress(b"/Fm Do"), cyclic=True))
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+
+
+def test_invoked_form_enforces_traversal_limit(client):
+    data = form_pdf(compress(b"/Fm Do"), compress(text("Form text")))
+    with apply_configuration(xform_maximum_invocations_per_extraction=1):
+        response = post_pdf(client, data)
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+
+
+def test_rejects_excessively_deep_invoked_form_chain(client):
+    data = form_pdf(*([compress(b"/Fm Do")] * 32), compress(text("Form text")))
+    response = post_pdf(client, data)
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+
+
+def test_repeated_invocation_is_not_a_cycle(client):
+    data = form_pdf(compress(text("Form text")), calls=b"/Fm Do /Fm Do")
+    response = post_pdf(client, data)
+    assert response.status_code == 200
+    assert response.json()["pages"][1] == {"page": 2, "text": "Form text\nForm text"}
+
+
+def test_preserves_blank_page_with_valid_form(client):
+    response = post_pdf(client, form_pdf(compress(b"q Q")))
+    assert response.status_code == 200
+    assert response.json()["pages"][1] == {"page": 2, "text": ""}
+
+
 def test_preserves_valid_compressed_text_and_blank_page(client):
     response = post_pdf(client, pdf_bytes(
         ArrayObject([
@@ -327,6 +416,29 @@ def test_rejects_invalid_pdf_without_disclosing_input(client, caplog, data, deta
     assert response.status_code == 422
     assert response.json() == {"detail": detail}
     assert "private malformed bytes" not in caplog.text
+
+
+def test_requires_final_eof_for_incremental_revision(client, caplog):
+    writer = PdfWriter(BytesIO(pdf_bytes(text("Original page"))), incremental=True)
+    writer.append(BytesIO(pdf_bytes(text("Added page"))))
+    data = BytesIO()
+    writer.write(data)
+    complete = data.getvalue()
+    response = post_pdf(client, complete + b" " * 8190 + b"\r\n")
+    assert response.status_code == 200
+    assert response.json() == {
+        "page_count": 2,
+        "pages": [{"page": 1, "text": "Original page"}, {"page": 2, "text": "Added page"}],
+        "sections": [],
+    }
+
+    truncated, eof, _ = complete.rpartition(b"%%EOF")
+    assert eof
+    for suffix in (b"", b"%%EO", b"%%EOFjunk"):
+        response = post_pdf(client, truncated + suffix)
+        assert response.status_code == 422
+        assert response.json() == {"detail": "Unreadable PDF"}
+    assert not any(record.exc_info for record in caplog.records)
 
 
 def test_rejects_broken_xref_pointer_in_otherwise_readable_pdf(client, caplog):

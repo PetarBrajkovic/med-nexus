@@ -3,7 +3,8 @@ import re
 from binascii import unhexlify
 from collections import Counter, defaultdict
 from collections.abc import AsyncGenerator, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from os import SEEK_END
 from typing import BinaryIO
 from zlib import decompressobj
 from zlib import error as ZlibError
@@ -26,6 +27,7 @@ from .schemas import PdfExtractResponse, PdfPage, PdfSection
 MAX_PDF_BYTES = 20 * 1024 * 1024
 MAX_MULTIPART_BYTES = MAX_PDF_BYTES + 64 * 1024
 MAX_FLATE_BYTES = 75_000_000
+MAX_FORM_DEPTH = 32
 PYPDF_INPUT_ERRORS = (
     PyPdfError, DependencyError, LookupError, TypeError, ValueError,
     AttributeError, RecursionError, ArithmeticError, NotImplementedError, ZlibError, AssertionError,
@@ -122,10 +124,11 @@ def decode_ascii85(data: bytes) -> bytes:
     return ASCII85Decode.decode(encoded + eod)
 
 
-class StrictPageContentStream(StreamObject):
+class StrictContentStream(StreamObject):
     def __init__(self, source: EncodedStreamObject) -> None:
         super().__init__()
         self.source = source
+        self.update(source)
 
     def get_data(self) -> bytes:
         source = self.source
@@ -133,10 +136,10 @@ class StrictPageContentStream(StreamObject):
         filters = filters if isinstance(filters, ArrayObject) else (filters,)
         config = get_configuration()
         if not 1 <= len(filters) <= min(2, config.stream_filters_maximum_length):
-            raise PdfReadError("Unsupported page content filter chain")
+            raise PdfReadError("Unsupported content filter chain")
         filters = tuple(name.get_object() for name in filters)
         if not all(isinstance(name, NameObject) for name in filters):
-            raise PdfReadError("Invalid page content filter name")
+            raise PdfReadError("Invalid content filter name")
 
         params = source[DECODE_PARMS] if DECODE_PARMS in source else NullObject()
         if not isinstance(params, NullObject):
@@ -145,7 +148,7 @@ class StrictPageContentStream(StreamObject):
                 not isinstance(option, NullObject) and (type(option) is not DictionaryObject or option)
                 for option in (value.get_object() for value in params)
             ):
-                raise PdfReadError("Unsupported page content decode parameters")
+                raise PdfReadError("Unsupported content decode parameters")
 
         data = source._data
         if filters[0] in HEX_FILTERS:
@@ -161,7 +164,7 @@ class StrictPageContentStream(StreamObject):
         if not filters:
             return data
         if len(filters) != 1 or filters[0] not in FLATE_FILTERS:
-            raise PdfReadError("Unsupported page content filter chain")
+            raise PdfReadError("Unsupported content filter chain")
         limit = min(MAX_FLATE_BYTES, config.zlib_maximum_output_length or MAX_FLATE_BYTES)
         inflater = decompressobj()
         decoded = inflater.decompress(data, limit)
@@ -170,12 +173,55 @@ class StrictPageContentStream(StreamObject):
         return decoded
 
 
-def page_stream(stream: PdfObject) -> StreamObject:
+def strict_stream(stream: PdfObject) -> StreamObject:
     if isinstance(stream, EncodedStreamObject):
-        return StrictPageContentStream(stream)
+        return StrictContentStream(stream)
     if not isinstance(stream, StreamObject):
-        raise PdfReadError("Invalid page content stream")
+        raise PdfReadError("Invalid content stream")
     return stream
+
+
+def prepare_invoked_forms(
+    page: PageObject, content: ContentStream, reader: PdfReader, restore: ExitStack,
+) -> None:
+    active: set[int] = set()
+    invocations = 0
+    limit = get_configuration().xform_maximum_invocations_per_extraction
+
+    def visit(owner: DictionaryObject, stream: ContentStream) -> None:
+        nonlocal invocations
+        xobjects = None
+        for operands, operator in stream.operations:
+            if operator != b"Do":
+                continue
+            if len(operands) != 1 or not isinstance(operands[0], NameObject):
+                raise PdfReadError("Invalid XObject invocation")
+            name = operands[0]
+            if xobjects is None:
+                xobjects = owner.get_inherited("/Resources")["/XObject"]
+                if not isinstance(xobjects, DictionaryObject) or isinstance(xobjects, StreamObject):
+                    raise PdfReadError("Invalid XObject resources")
+            original = xobjects.raw_get(name)
+            target = original.get_object()
+            if not isinstance(target, StreamObject):
+                raise PdfReadError("Invalid XObject stream")
+            if target["/Subtype"] == "/Image":
+                continue
+            if target["/Subtype"] != "/Form":
+                raise PdfReadError("Unsupported XObject subtype")
+            form = strict_stream(target)
+            identity = id(form.source if isinstance(form, StrictContentStream) else form)
+            if identity in active or len(active) >= MAX_FORM_DEPTH or invocations >= limit:
+                raise PdfReadError("Cyclic or excessive Form XObject invocations")
+            invocations += 1
+            active.add(identity)
+            visit(form, ContentStream(form, reader, "bytes"))
+            active.remove(identity)
+            if form is not target:
+                restore.callback(xobjects.__setitem__, name, original)
+                xobjects[name] = form
+
+    visit(page, content)
 
 
 def extract_page_text(page: PageObject, reader: PdfReader) -> str:
@@ -186,14 +232,15 @@ def extract_page_text(page: PageObject, reader: PdfReader) -> str:
     if isinstance(contents, NullObject):
         return page.extract_text()
     if isinstance(contents, ArrayObject):
-        contents = ArrayObject(page_stream(item.get_object()) for item in contents)
+        contents = ArrayObject(strict_stream(item.get_object()) for item in contents)
     else:
-        contents = page_stream(contents)
-    page[CONTENTS] = ContentStream(contents, reader, "bytes")
-    try:
+        contents = strict_stream(contents)
+    content = ContentStream(contents, reader, "bytes")
+    with ExitStack() as restore:
+        prepare_invoked_forms(page, content, reader, restore)
+        restore.callback(page.__setitem__, CONTENTS, original)
+        page[CONTENTS] = content
         return page.extract_text()
-    finally:
-        page[CONTENTS] = original
 
 
 def page_tree_count(reader: PdfReader) -> int:
@@ -224,10 +271,28 @@ def page_tree_count(reader: PdfReader) -> int:
     return visit(reader.root_object["/Pages"], 0)
 
 
-def extract_pdf(source: BinaryIO) -> PdfExtractResponse:
+def validate_pdf_boundaries(source: BinaryIO) -> None:
     if source.read(5) != b"%PDF-":
         raise InvalidPdf("Unreadable PDF")
-    source.seek(0)
+    end = source.seek(0, SEEK_END)
+    while end:
+        start = max(0, end - 8192)
+        source.seek(start)
+        tail = source.read(end - start).rstrip(PDF_WHITESPACE)
+        if tail:
+            marker_line_break = start + len(tail) - 6
+            if marker_line_break >= 0:
+                source.seek(marker_line_break)
+                if source.read(6) in (b"\n%%EOF", b"\r%%EOF"):
+                    source.seek(0)
+                    return
+            break
+        end = start
+    raise InvalidPdf("Unreadable PDF")
+
+
+def extract_pdf(source: BinaryIO) -> PdfExtractResponse:
+    validate_pdf_boundaries(source)
     with readable_pdf(), PdfReader(source, strict=True) as reader:
         if reader.is_encrypted:
             raise InvalidPdf("Encrypted PDF")
