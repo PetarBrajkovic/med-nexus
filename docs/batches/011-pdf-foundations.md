@@ -25,6 +25,15 @@ The worker saw five indexing/search failures in a separate Qdrant run; the
 full integration Python suite with fresh Qdrant and live extraction passed on
 the final Python change. Rust and Solid were unchanged since the combined run.
 
+Seventh review blocked `1777440` on two #73 cases only. `f4b407b` rejects
+truncated incremental revisions and corrupt invoked form streams. The parent
+verified both fixes (68 PDF tests), reran the full Python suite and live HTTP
+checks. No further independent review was dispatched. Rust and Solid unchanged.
+
+Dispatch history: #73 eight runs including the interrupted final correction,
+#74 six, #75 one, seven independent reviews. `199024c` replaces this unbounded
+process with a fixed dispatch budget and representative acceptance cases.
+
 ## Read in ingest order
 
 1. `frontend/src/UploadForm.tsx` and `upload.ts`: one nonempty PDF up to 20 MiB,
@@ -49,7 +58,7 @@ the final Python change. Rust and Solid were unchanged since the combined run.
 From the respective service directories, follow their READMEs for setup.
 
 - Python 3.14 venv, requirements, `pip check`, `python -m pytest -q` with
-  `QDRANT_TEST_URL` on disposable Qdrant: 197 passed. Live Uvicorn multipart
+  `QDRANT_TEST_URL` on disposable Qdrant: 206 passed. Live Uvicorn multipart
   test: 200 with blank page 2 and Methods on page 3; 422 for malformed,
   blank and encrypted inputs. Try `/pdf/extract` at `/docs` with a public PDF.
 - Rust with SQLX_OFFLINE=true and SQLx disposable MySQL grants: `cargo fmt --check`,
