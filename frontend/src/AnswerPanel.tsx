@@ -8,8 +8,12 @@ function chunkKey(chunk: Pick<AnswerChunk, "document_id" | "chunk_index">) {
 
 function sourceUrl(url: string | null | undefined) {
   if (!url) return undefined;
-  const parsed = URL.parse(url);
-  return parsed?.protocol === "https:" || parsed?.protocol === "http:" ? parsed.href : undefined;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function AnswerResult(props: { response: AnswerResponse; id: string }) {

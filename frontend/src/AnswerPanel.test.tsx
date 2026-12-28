@@ -83,7 +83,20 @@ it("links inline and finding markers to focusable original evidence by document 
   expect(uploaded.queryByText(/Section:|PMID/)).toBeNull();
 });
 
-it.each([null, "javascript:alert(1)"])("shows a PMID without a source link for URL %s", url => {
+it("renders the PubMed source link without URL.parse", () => {
+  const parse = Object.getOwnPropertyDescriptor(URL, "parse");
+  Object.defineProperty(URL, "parse", { configurable: true, value: undefined });
+  try {
+    showPanel({ kind: "result", response: answer });
+    expect(screen.getByRole("link", { name: "PMID 123" }).getAttribute("href"))
+      .toBe("https://pubmed.ncbi.nlm.nih.gov/123/");
+  } finally {
+    if (parse) Object.defineProperty(URL, "parse", parse);
+    else Reflect.deleteProperty(URL, "parse");
+  }
+});
+
+it.each([null, "https://", "javascript:alert(1)"])("shows a PMID without a source link for URL %s", url => {
   showPanel({ kind: "result", response: {
     ...answer, citations: [{ ...answer.citations[1], url }],
   } });
@@ -93,13 +106,14 @@ it.each([null, "javascript:alert(1)"])("shows a PMID without a source link for U
   expect(screen.getByText(/The trial measured sleep/).textContent).toBe(answer.answer);
 });
 
-it("shows an available source link without requiring a PMID", () => {
-  const url = "https://example.org/protocol.pdf";
-  showPanel({ kind: "result", response: {
-    ...answer, citations: [{ ...answer.citations[0], url }],
-  } });
-  expect(screen.getByRole("link", { name: "View source" }).getAttribute("href")).toBe(url);
-});
+it.each(["http://example.org/protocol.pdf", "https://example.org/protocol.pdf"])(
+  "shows the source link %s without requiring a PMID", url => {
+    showPanel({ kind: "result", response: {
+      ...answer, citations: [{ ...answer.citations[0], url }],
+    } });
+    expect(screen.getByRole("link", { name: "View source" }).getAttribute("href")).toBe(url);
+  },
+);
 
 it("clears stale answers, keeps the disclaimer, and distinguishes abstention from failure", () => {
   const update = showPanel({ kind: "idle" });
