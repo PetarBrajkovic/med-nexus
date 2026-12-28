@@ -2,9 +2,9 @@
 
 ## Select
 
-1. Confirm permission for child model calls and repository changes. A batch request authorizes only the top-level orchestrator to dispatch workers, replacements and independent reviewers throughout that batch, including repeated corrections. Planning alone does not authorize dispatch. Confirm a clean, current main with these instructions committed. Record its SHA, existing worktrees and the next unused batch number. Stop on unrelated edits or an outstanding integration; never stash or reset human work.
+1. Confirm permission for child model calls and repository changes. A batch request authorizes only the top-level orchestrator to dispatch workers, replacements and independent reviewers throughout that batch, within the [dispatch budget](#recovery-loop). Planning alone does not authorize dispatch. Confirm a clean, current main with these instructions committed. Record its SHA, existing worktrees and the next unused batch number. Stop on unrelated edits or an outstanding integration; never stash or reset human work.
 2. Read #7 and query `gh issue list -m "S1: search slice" --state open --limit 100 --json number,title,body,blockedBy,assignees`. Use the current milestone from #7 when it changes. Check comments for selected issues. Exclude assigned tickets, open blockers and missing prerequisites. Apply explicit IDs or user priorities, then map order. Skip overlapping write sets (including shared routers, manifests, lockfiles and docs) and shared mutable test resources. Report why fewer tasks fit rather than bypassing a dependency. Default to three workers; a requested N caps this batch, not the reviewer.
-3. Show issue, role, owner paths, model, effort and checks. Recheck availability and claim each with `gh issue edit N --add-assignee @me`. Create sibling worktrees from the same base, e.g. `git worktree add -b batch/001/52 ../mn-001-52 BASE_SHA`. Verify branch and base. Use isolated local configs, ports and disposable test stores; ignored secrets and environments do not follow Git. Never put secrets in prompts or logs.
+3. Pin the [acceptance bar](implementation.md#acceptance-bar) in each brief and reuse it for review. Show issue, role, owner paths, model, effort and checks. Recheck availability and claim each with `gh issue edit N --add-assignee @me`. Create sibling worktrees from the same base, e.g. `git worktree add -b batch/001/52 ../mn-001-52 BASE_SHA`. Verify branch and base. Use isolated local configs, ports and disposable test stores; ignored secrets and environments do not follow Git. Never put secrets in prompts or logs.
 
 ## Dispatch
 
@@ -25,10 +25,9 @@ Check exits, reports, commit ranges, owned paths and worktree status. Continue i
 
 ## Recovery loop
 
-For a failed assignment or review blocker, **continue without asking for retry permission**. There is no fixed attempt limit. Only the top-level orchestrator dispatches children; workers and reviewers report back and never delegate.
+**Hard dispatch budget per task or batch, including resumes.** For N selected tickets: N initial workers, at most one corrective worker per ticket, one full independent review and one focused independent recheck (at most 2N + 2 child runs). Replacements, crashes and failed starts count. Record counts, SHAs, checks and unresolved items in the private batch log; summarize in the handoff. Recover counts before resuming. Never reset by renaming, splitting or restarting work. Only an explicit human override increases the budget.
 
-1. Record the failure and inspect the last attempt. Once the previous worker stops, assign a fresh worker the same branch, ownership and model settings, with the evidence, prior attempts and a concrete next check. Preserve existing work.
-2. Verify the fix, reintegrate it, rerun affected checks and update the handoff. Dispatch a fresh independent reviewer on the new candidate. Repeat until checks and review pass.
-3. If progress stalls, change the approach rather than repeating an identical attempt. Escalate only when a decision, missing prerequisite or permission outside the batch is needed. Keep scope, architecture, tests and explicit resource limits intact.
-
-The loop ends at the [human approval gate](integration.md), not at an automatic merge, issue closure or push.
+1. The parent triages findings against the [pinned acceptance bar](implementation.md#acceptance-bar). Advisory findings never trigger dispatch. Collect all blockers together. A failed initial worker may use its correction slot before integration; it gets no second slot after review.
+2. Without asking permission, dispatch one consolidated correction per affected ticket with a slot left. Preserve its branch. Send only relevant evidence and checks. Rerun affected checks only; reuse unchanged results. Keep logs private and read summaries or failure excerpts, not full transcripts.
+3. After the full review, use at most one focused recheck of the combined fixes. No new full review or search for unrelated edge cases. Stop earlier on a repeated failure with no new evidence. Report progress at each gate.
+4. At the cap, stop model calls automatically. Record optional work as deferred. For genuine unresolved blockers, preserve branches, record the failure and next check, keep affected issues open and dependents blocked. Present only an independently verified clean subset if available; otherwise report blocked, never pass by exhaustion. Do not ask for retry decisions or start another batch. The [human approval gate](integration.md) still applies to landing.

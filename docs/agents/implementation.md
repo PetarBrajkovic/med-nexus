@@ -1,5 +1,11 @@
 # Implementation and walkthrough
 
+## Acceptance bar
+
+Build a working faculty-project demo, not exhaustive production hardening. Before dispatch, pin the ticket’s explicit requirements, one representative success, common failures, relevant boundaries and required checks. Use the same bar when drafting tickets, implementing and reviewing. Broad wording like “malformed PDF” calls for representative cases, not every encoding or possible corruption. Prefer a documented supported subset and clear errors over building another parser.
+
+Block only for a demonstrable unmet requirement on supported inputs, a failed or missing required check, a real regression, or a credible material security, privacy, data-loss or evidence-integrity risk. Never waive explicit safety requirements. Give the criterion, evidence and impact. Record rare variants, speculative risks, polish and future integration needs as non-blocking limitations in the handoff. Do not silently expand scope, weaken tests or file a ticket for every suggestion.
+
 ## Programming principles
 
 Use these defaults across languages. They draw on Jonathan Blow’s [data-oriented design](https://www.youtube.com/watch?v=ZHqFrNyLlpA) and Casey Muratori’s [semantic compression](https://caseymuratori.com/blog_0015).
@@ -24,4 +30,4 @@ Use these defaults across languages. They draw on Jonathan Blow’s [data-orient
 
 Confirm the assigned worktree, branch, base SHA, issue, ownership and acceptance checks. Read the ticket and relevant callers before editing. Report a conflicting contract or need for another worker's files to the parent rather than expanding scope. Never dispatch children or update shared planning documents, GitHub or main.
 
-Run the ticket checks, inspect the diff and stage only owned paths. Commit on the assigned branch. Return SHA, changed paths, acceptance evidence with commands and outcomes, skipped checks, demo steps, design trade-offs and remaining risks. If blocked, preserve work and report the exact failure. The parent owns integration and the batch handoff.
+Run only the assigned ticket checks, inspect the diff and stage only owned paths. Commit on the assigned branch. Return SHA, changed paths, acceptance evidence with commands and outcomes, skipped checks, demo steps, design trade-offs and remaining risks. If blocked, preserve work and report the exact failure. The parent owns integration and the batch handoff.
