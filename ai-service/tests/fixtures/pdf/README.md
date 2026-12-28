@@ -2,8 +2,8 @@
 
 `tests/test_pdf.py` generates its own PDFs. It runs offline, including tests for
 an interior blank page, two columns, bookmarks, encrypted and image-only files,
-malformed input, and the exact 20,971,520-byte file limit. No patient data or
-article PDFs are stored here.
+malformed input (including a broken page content reference), and the exact
+20,971,520-byte file limit. No patient data or article PDFs are stored here.
 
 ## Checks with published PDFs
 
@@ -27,6 +27,10 @@ were not changed.
 
 ## Guidance for P16
 
+- Treat a `422` from `/pdf/extract` as non-retryable for the same upload.
+  Replace the invalid, encrypted or textless file rather than resubmitting
+  unchanged bytes. Malformed bookmarks alone do not fail extraction; use the
+  page text when usable headings are absent.
 - `pages` is the authoritative citation input: 1-based PDF positions, in file
   order, including blank or image-only pages as empty text when other pages
   contain text. Skip empty pages without renumbering. Chunk within page boundaries

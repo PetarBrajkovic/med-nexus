@@ -18,9 +18,9 @@ from .schemas import PdfExtractResponse, PdfPage, PdfSection
 
 MAX_PDF_BYTES = 20 * 1024 * 1024
 MAX_MULTIPART_BYTES = MAX_PDF_BYTES + 64 * 1024
-PDF_PARSE_ERRORS = (
+PYPDF_INPUT_ERRORS = (
     PyPdfError, DependencyError, LookupError, TypeError, ValueError,
-    AttributeError, RecursionError, ArithmeticError, NotImplementedError, ZlibError,
+    AttributeError, RecursionError, ArithmeticError, NotImplementedError, ZlibError, AssertionError,
 )
 SURROGATE = re.compile(r"[\ud800-\udfff]")
 HEADING = re.compile(
@@ -96,13 +96,11 @@ def extract_pdf(source: BinaryIO) -> PdfExtractResponse:
         with PdfReader(source, strict=True) as reader:
             if reader.is_encrypted:
                 raise InvalidPdf("Encrypted PDF")
-            pages = [
-                PdfPage(page=number, text=page.extract_text().strip())
-                for number, page in enumerate(reader.pages, 1)
-            ]
-            bookmarks = bookmark_titles(reader, len(pages))
-    except PDF_PARSE_ERRORS:
+            page_texts = [page.extract_text() for page in reader.pages]
+            bookmarks = bookmark_titles(reader, len(page_texts))
+    except PYPDF_INPUT_ERRORS:
         raise InvalidPdf("Unreadable PDF") from None
+    pages = [PdfPage(page=number, text=text.strip()) for number, text in enumerate(page_texts, 1)]
     if any(SURROGATE.search(page.text) for page in pages):
         raise InvalidPdf("Unreadable PDF")
     if not any(page.text for page in pages):
@@ -120,7 +118,7 @@ def bookmark_titles(reader: PdfReader, page_count: int) -> dict[int, set[str]]:
                 index = reader.get_destination_page_number(entry)
                 if index is not None and 0 <= index < page_count:
                     titles[index + 1].add(" ".join(entry.title.split()).casefold())
-    except (*PDF_PARSE_ERRORS, AssertionError):
+    except PYPDF_INPUT_ERRORS:
         return {}
     return titles
 
