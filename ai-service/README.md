@@ -146,3 +146,48 @@ chunks, set `QDRANT_TEST_URL` as above and run:
 This times five alternating warm requests per mode (`top_k: 5`) through
 FastAPI's in-process test client, including local Qdrant but excluding indexing,
 model loading and Rust. Longer chunks can take substantially longer to rerank.
+
+## Answers
+
+`POST /answer` uses the same hybrid search with reranking. Set
+`ANSWER_SCORE_CUTOFF` before startup to override the provisional default `0.0`
+(on the raw reranker score scale, not a probability). Equality passes the
+cutoff. Empty or below-cutoff results abstain and return the available chunks
+without calling Ollama. Score calibration is deferred to S6.
+
+The prompt tries up to seven whole original chunks in rank order. An oversized
+chunk is skipped, never truncated. At least one supplied chunk must meet the
+cutoff. The selected MedGemma model uses byte fallback: the worker budgets one
+input token per UTF-8 byte as a conservative estimate and reserves another 128
+tokens for Ollama's template and special tokens. Instructions, question and
+numbered chunks share that budget. This can fit fewer than five full-size
+chunks; it avoids relying on the unrelated embedding tokenizer. The Ollama
+client also checks the actual reported prompt count against 3,584. A question
+that does not fit even without evidence returns 422.
+
+The single local call returns answer text and finding references, not evidence
+quotes. The worker validates markers against the chunks in that prompt, then
+builds citation identities and quotes from retrieval. Invalid output and Ollama
+errors return 503, not abstention. This checks reference integrity, not whether
+every claim is entailed by its citation. Use the optional `use_retrieval: false`
+and `decision: true` flags only for evaluation as described in the
+[contract](../docs/api-contract.md#post-answer).
+
+### Recorded isolated example (#70)
+
+With Qdrant 1.20.0 on test ports 17633/17634 and the selected local Ollama model,
+index one page (page 4, section `Methods`) with this synthetic text:
+
+> Participants recorded their total sleep duration and the time it took them to fall asleep each night.
+
+Ask `What sleep outcomes did the trial measure?` at `top_k: 8`. The live service
+returned 200 in 2.76 s with two findings, both citing `[1]`, and this answer:
+
+> The trial measured total sleep duration and the time it took participants to fall asleep each night [1].
+
+Marker 1 resolved to `6f1c2a9e-4702-4a8f-a650-a61b84d36d5b`, chunk 0; its text
+matched the indexed page verbatim (score 3.878). Before indexing, the same
+question abstained with no chunks. After indexing, `Do redwoods release seeds
+from cones?` abstained and retained the original chunk (score −10.193). A no-RAG
+decision call for `Is the Earth a planet?` returned `yes` with no citations or
+chunks. This is a wiring smoke check, not an accuracy or latency benchmark.
