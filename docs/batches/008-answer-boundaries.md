@@ -11,10 +11,14 @@ Base `ac81d54cfc71e0dbc46a3257001d97ce19d1fb2b`. All three assignments included:
 
 ## Reproduce and check
 
-Use the Windows prerequisites and isolated stores in [the S1 runbook](../s1-smoke.md), with local Ollama serving the #13 tag. In `ai-service`, install requirements into a fresh venv, set `QDRANT_TEST_URL` to disposable Qdrant, then run `python -m pytest -q` (94 passed). Run `python -m app` with `QDRANT_URL` pointing there and inspect `/health` for `ollama_model_ready`. The worker also generated a synthetic sleep-trial sentence locally in 0.62 s; this is not a quality or latency benchmark. One earlier worker search test returned 503; two repeats and integration passed.
+Use the Windows prerequisites and isolated stores in [the S1 runbook](../s1-smoke.md), with local Ollama serving the #13 tag. In `ai-service`, install requirements into a fresh venv, set `QDRANT_TEST_URL` to disposable Qdrant, then run `python -m pytest -q` (96 passed). Run `python -m app` with `QDRANT_URL` pointing there and inspect `/health` for `ollama_model_ready`. The worker also generated a synthetic sleep-trial sentence locally in 0.62 s; this is not a quality or latency benchmark. One earlier worker search test returned 503; two repeats and integration passed.
 
 In `backend` use `SQLX_OFFLINE=true` and a disposable `DATABASE_URL` with [test grants](../../backend/README.md). `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo build --locked` and `cargo test --locked` passed (68 tests). For answered and abstained examples run `cargo test --test http answer_` (wiremock). In `frontend`, `npm ci`, `npm test` (35 passed) and `npm run build` including type checking passed. The worker checked Tab/Enter on repeated references in an isolated Edge render.
 
 Integration used the S1 stack helpers with disposable MySQL and Qdrant. Rust served HTML, both health endpoints reported ready, empty search returned 200 and an evaluation switch returned 422 `bad_request`. A valid question currently returns 422 `ai_rejected` because Python `/answer` is not registered. Test processes and stores were removed.
 
 **Not yet end to end:** #70 owns passage budgeting, generation, grounding and the Python route; #71 owns live Solid requests and navigation. #72 verifies the browser path, abstention and recovery. No live cited answer or accuracy claim in this batch.
+
+## Review corrections
+
+The initial review blocked on uncited findings and incomplete contract examples. #68 `9a32b9a` rejects empty finding references with 502 before any lookup. #67 `26c9bb9` aligns the health and answer examples in `docs/api-contract.md` with the wire format and checks them without repairing their data. Rust fmt, Clippy, build, all 68 Rust and 96 Python tests and the isolated live checks passed again; frontend was unchanged.
