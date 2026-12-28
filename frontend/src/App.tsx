@@ -1,5 +1,6 @@
 import { createRouter } from "@solidjs/router";
 import { createSignal } from "solid-js";
+import { AnswerPage } from "./AnswerPage";
 import { ImportPage } from "./ImportPage";
 import { SearchPage } from "./SearchPage";
 
@@ -77,6 +78,7 @@ const Router = createRouter({
   routes: [
     { path: "/", component: ServiceStatus },
     { path: "/search", component: SearchPage },
+    { path: "/answer", component: AnswerPage },
     { path: "/import", component: ImportPage },
   ],
 });
@@ -91,6 +93,7 @@ export function App() {
             <nav>
               <a href="/">Service status</a>
               <a href="/search">Evidence search</a>
+              <a href="/answer">Ask a question</a>
               <a href="/import">PubMed import</a>
             </nav>
           </header>
