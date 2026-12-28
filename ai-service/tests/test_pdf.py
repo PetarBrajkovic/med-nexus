@@ -1,11 +1,14 @@
 import asyncio
 from io import BytesIO
+from zlib import compress, compressobj
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, IndirectObject, NameObject
+from pypdf.generic import (
+    ArrayObject, DecodedStreamObject, DictionaryObject, EncodedStreamObject, IndirectObject, NameObject,
+)
 
 from app.main import app
 
@@ -17,7 +20,7 @@ def client():
 
 
 def pdf_bytes(
-    *page_content: bytes,
+    *page_content: bytes | EncodedStreamObject | ArrayObject,
     password: str | None = None,
     bookmarks: tuple[tuple[str, int], ...] = (),
     to_unicode: bytes | None = None,
@@ -38,9 +41,12 @@ def pdf_bytes(
         page[NameObject("/Resources")] = DictionaryObject({
             NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
         })
-        stream = DecodedStreamObject()
-        stream.set_data(content)
-        page.replace_contents(stream)
+        if isinstance(content, bytes):
+            stream = DecodedStreamObject()
+            stream.set_data(content)
+            page.replace_contents(stream)
+        else:
+            page.replace_contents(content)
     for title, page in bookmarks:
         writer.add_outline_item(title=title, page_number=page)
     if malformed_bookmark is not None:
@@ -82,6 +88,58 @@ def test_extracts_headings_and_preserves_page_provenance(client):
              "text": "1. Introduction\nOpening sentence.\n\nContinued sentence."},
             {"title": "Methods", "start_page": 3, "text": "Methods\nTwo measurements."},
         ],
+    }
+
+
+def flate_stream(data: bytes, *, hex_encoded: bool = False) -> EncodedStreamObject:
+    stream = EncodedStreamObject()
+    flate = NameObject("/FlateDecode")
+    if hex_encoded:
+        stream[NameObject("/Filter")] = ArrayObject([NameObject("/ASCIIHexDecode"), flate])
+        data = data.hex().encode("ascii") + b">"
+    else:
+        stream[NameObject("/Filter")] = flate
+    stream._data = data
+    return stream
+
+
+@pytest.mark.parametrize("page", [
+    flate_stream(b"private corrupt stream"),
+    flate_stream(compress(text("Missing evidence"))[:-4]),
+    ArrayObject([flate_stream(compress(b"q Q")), flate_stream(b"private corrupt stream")]),
+    flate_stream(b"private corrupt stream", hex_encoded=True),
+    flate_stream(b""),
+], ids=["bad-header", "truncated", "array", "filter-chain", "empty-encoded-bytes"])
+def test_corrupt_page_content_is_not_reported_as_blank_or_partial(client, caplog, page):
+    response = post_pdf(client, pdf_bytes(text("Readable page"), page))
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+    assert "private corrupt stream" not in caplog.text
+    assert not any(record.exc_info for record in caplog.records)
+
+
+def test_rejects_page_content_that_exceeds_the_inflate_limit(client):
+    compressor = compressobj()
+    block = b" " * 1_000_000
+    compressed = b"".join(compressor.compress(block) for _ in range(76)) + compressor.flush()
+    response = post_pdf(client, pdf_bytes(text("Readable page"), flate_stream(compressed)))
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+
+
+def test_preserves_valid_compressed_text_and_blank_page(client):
+    response = post_pdf(client, pdf_bytes(
+        ArrayObject([
+            flate_stream(compress(b"q Q") + b"\n"),
+            flate_stream(compress(text("Example")), hex_encoded=True),
+        ]),
+        flate_stream(compress(b"")),
+    ))
+    assert response.status_code == 200
+    assert response.json() == {
+        "page_count": 2,
+        "pages": [{"page": 1, "text": "Example"}, {"page": 2, "text": ""}],
+        "sections": [],
     }
 
 
@@ -194,6 +252,22 @@ def test_rejects_attachment_disposition_for_readable_pdf(client):
         "/pdf/extract",
         content=(
             b'--upload\r\nContent-Disposition: attachment; name="file"; filename="paper.pdf"\r\n'
+            b"Content-Type: application/pdf\r\n\r\n"
+            + pdf_bytes(text("Example"))
+            + b"\r\n--upload--\r\n"
+        ),
+        headers={"Content-Type": "multipart/form-data; boundary=upload"},
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Expected one multipart file field named file"}
+
+
+def test_rejects_duplicate_dispositions_for_readable_pdf(client):
+    response = client.post(
+        "/pdf/extract",
+        content=(
+            b'--upload\r\nContent-Disposition: form-data; name="file"; filename="paper.pdf"\r\n'
+            b'Content-Disposition: form-data; name="file"; filename="paper.pdf"\r\n'
             b"Content-Type: application/pdf\r\n\r\n"
             + pdf_bytes(text("Example"))
             + b"\r\n--upload--\r\n"
