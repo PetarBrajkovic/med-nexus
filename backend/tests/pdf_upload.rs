@@ -1,0 +1,379 @@
+use std::{fs, io::Write, path::Path};
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+};
+use backend::{
+    db::{
+        self,
+        pdf::{PdfSummary, SectionSummary, find_summary, save_summary},
+    },
+    pdf_upload,
+};
+use serde_json::{Value, json};
+use sqlx::MySqlPool;
+use tempfile::TempDir;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const LIMIT: usize = 20_971_520;
+const BOUNDARY: &str = "test-boundary";
+
+fn sample_pdf(target_len: Option<usize>) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, content) in [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        "<< /Length 37 >>\nstream\nBT /F1 12 Tf 10 10 Td (Example) Tj ET\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ].into_iter().enumerate() {
+        offsets.push(pdf.len());
+        write!(pdf, "{} 0 obj\n{content}\nendobj\n", index + 1).unwrap();
+    }
+    let mut xref = b"xref\n0 6\n0000000000 65535 f \n".to_vec();
+    for offset in offsets {
+        writeln!(xref, "{offset:010} 00000 n ").unwrap();
+    }
+    xref.extend_from_slice(b"trailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n");
+    if let Some(len) = target_len {
+        let digits = 8;
+        let padding_end = len - xref.len() - digits - b"\n%%EOF\n".len();
+        pdf.push(b'%');
+        pdf.resize(padding_end - 1, b' ');
+        pdf.push(b'\n');
+    }
+    let offset = pdf.len();
+    pdf.extend_from_slice(&xref);
+    write!(pdf, "{offset}\n%%EOF\n").unwrap();
+    assert!(target_len.is_none_or(|expected| expected == pdf.len()));
+    pdf
+}
+
+fn part(name: &str, filename: &str, mime: Option<&str>, file: &[u8]) -> Vec<u8> {
+    let mut body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n"
+    ).into_bytes();
+    if let Some(mime) = mime {
+        write!(body, "Content-Type: {mime}\r\n").unwrap();
+    }
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(file);
+    body.extend_from_slice(b"\r\n");
+    body
+}
+
+fn pdf_part(file: &[u8]) -> Vec<u8> {
+    part("file", "sample.pdf", Some("application/pdf"), file)
+}
+
+fn finish(body: &mut Vec<u8>) {
+    write!(body, "--{BOUNDARY}--\r\n").unwrap();
+}
+
+fn router(pool: &MySqlPool, directory: &Path) -> Router {
+    Router::new().nest(
+        "/api",
+        pdf_upload::router(pool.clone(), directory.to_owned()),
+    )
+}
+
+async fn send(api: Router, body: Vec<u8>, expected: StatusCode) -> Value {
+    let req = Request::post("/api/documents/pdf")
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let res = api.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), expected);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/json");
+    serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap()
+}
+
+async fn upload(api: Router, mut body: Vec<u8>, expected: StatusCode) -> Value {
+    finish(&mut body);
+    send(api, body, expected).await
+}
+
+async fn assert_counts(pool: &MySqlPool, count: i64) {
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM ingest_jobs), (SELECT COUNT(*) FROM documents)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (count, count));
+}
+
+#[sqlx::test]
+async fn unsafe_name_cannot_choose_the_path_and_the_job_is_queued(pool: MySqlPool) {
+    let root = TempDir::new().unwrap();
+    let directory = root.path().join(pdf_upload::UPLOADS_DIR);
+    let file = sample_pdf(None);
+    let reply = upload(
+        router(&pool, &directory),
+        part("file", "../..\\sentinel.PDF", None, &file),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let id: Uuid = serde_json::from_value(reply["document_id"].clone()).unwrap();
+    let job_id = reply["job_id"].as_u64().unwrap();
+    assert_eq!(reply, json!({"job_id": job_id, "document_id": id}));
+    let path = directory.join(format!("{id}.pdf"));
+    assert_eq!(fs::read(&path).unwrap(), file);
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    assert!(!root.path().join("sentinel.PDF").exists());
+
+    let document = db::documents::find_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(document.source, db::documents::Source::Pdf);
+    assert_eq!(document.status, db::documents::DocumentStatus::Pending);
+    assert_eq!(document.pmid, None);
+    let saved: (u64, String, String) = sqlx::query_as(
+        "SELECT ingest_job_id, file_path, original_filename FROM documents WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        saved,
+        (job_id, path.to_str().unwrap().into(), "sentinel.PDF".into())
+    );
+    let job: (String, String, Value, u32) = sqlx::query_as(
+        "SELECT CAST(kind AS CHAR), CAST(status AS CHAR), params, total FROM ingest_jobs WHERE id = ?",
+    ).bind(job_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        job,
+        ("pdf".into(), "queued".into(), json!({"document_id":id}), 1)
+    );
+    assert_eq!(db::interrupt_running(&pool).await.unwrap(), 0);
+    assert_counts(&pool, 1).await;
+}
+
+#[sqlx::test]
+async fn invalid_multipart_and_invalid_pdfs_never_write(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let file = sample_pdf(None);
+    let mut extra = pdf_part(&file);
+    extra.extend(pdf_part(&file));
+    for body in [
+        Vec::new(),
+        pdf_part(b""),
+        pdf_part(b"%PDF-1.4\nnot a PDF\nstartxref\n9\n%%EOF\n"),
+        pdf_part(&file[..file.len() - 10]),
+        part("wrong", "test.pdf", Some("application/pdf"), &file),
+        part("file", "test.txt", None, &file),
+        part("file", "test.pdf", Some("text/plain"), &file),
+        part("file", "test.pdf", Some("not-a-mime"), &file),
+        extra,
+    ] {
+        let result = upload(
+            router(&pool, temp.path()),
+            body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert_eq!(result["error"]["code"], "bad_request");
+    }
+    send(
+        router(&pool, temp.path()),
+        pdf_part(&file),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_counts(&pool, 0).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[sqlx::test]
+async fn enforces_file_limit_separately_from_multipart_overhead(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let api = router(&pool, temp.path());
+    for len in [LIMIT + 1, LIMIT + 16 * 1024 + 1] {
+        let result = upload(
+            api.clone(),
+            pdf_part(&sample_pdf(Some(len))),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        )
+        .await;
+        assert_eq!(result["error"]["code"], "upload_too_large");
+    }
+    assert_counts(&pool, 0).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    let reply = upload(
+        api,
+        part(
+            "file",
+            "name.txt",
+            Some("application/pdf"),
+            &sample_pdf(Some(LIMIT)),
+        ),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let id = reply["document_id"].as_str().unwrap();
+    assert_eq!(
+        fs::metadata(temp.path().join(format!("{id}.pdf")))
+            .unwrap()
+            .len(),
+        LIMIT as u64
+    );
+    assert_counts(&pool, 1).await;
+}
+
+#[sqlx::test]
+async fn document_insert_failure_rolls_back_job_without_a_file(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    sqlx::query("ALTER TABLE documents ADD CONSTRAINT reject_pdf CHECK (source <> 'pdf')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reply = upload(
+        router(&pool, temp.path()),
+        pdf_part(&sample_pdf(None)),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(
+        reply,
+        json!({"error":{"code":"internal_error","message":"An internal error occurred."}})
+    );
+    assert_counts(&pool, 0).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[sqlx::test]
+async fn filesystem_failure_rolls_back_job_and_document(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let blocked_directory = temp.path().join("uploads");
+    fs::write(&blocked_directory, "leave intact").unwrap();
+    let reply = upload(
+        router(&pool, &blocked_directory),
+        pdf_part(&sample_pdf(None)),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], "internal_error");
+    assert_counts(&pool, 0).await;
+    assert_eq!(
+        fs::read_to_string(&blocked_directory).unwrap(),
+        "leave intact"
+    );
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn migration_upgrades_existing_pubmed_rows_without_changing_job_defaults(pool: MySqlPool) {
+    sqlx::migrate!().run_to(1, &pool).await.unwrap();
+    let job = "INSERT INTO ingest_jobs (kind, params) VALUES ('pubmed', '{\"pmids\":[\"123\"]}')";
+    let job_id = sqlx::query(job)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_id();
+    let article = db::documents::insert_pending_pubmed(
+        &pool,
+        &db::documents::NewPubmedDocument {
+            ingest_job_id: Some(job_id),
+            pmid: "123".into(),
+            title: "Example article".into(),
+            journal: None,
+            year: None,
+            authors: vec![],
+            mesh_terms: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    db::documents::mark_indexed(&pool, article).await.unwrap();
+    db::migrate(&pool).await.unwrap();
+    sqlx::query(job).execute(&pool).await.unwrap();
+    let statuses: Vec<String> =
+        sqlx::query_scalar("SELECT CAST(status AS CHAR) FROM ingest_jobs ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(statuses, ["running", "running"]);
+    assert_eq!(db::interrupt_running(&pool).await.unwrap(), 2);
+    let document = db::documents::find_by_pmid(&pool, "123")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(document.id, article);
+    assert_eq!(document.status, db::documents::DocumentStatus::Indexed);
+    assert!(find_summary(&pool, article).await.unwrap().is_none());
+    assert!(matches!(
+        save_summary(
+            &pool,
+            &PdfSummary {
+                document_id: article,
+                document_summary: "Not applicable".into(),
+                section_summaries: Vec::new()
+            }
+        )
+        .await,
+        Err(sqlx::Error::RowNotFound)
+    ));
+}
+
+#[sqlx::test]
+async fn summaries_preserve_order_and_replace_atomically_on_retry(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let reply = upload(
+        router(&pool, temp.path()),
+        pdf_part(&sample_pdf(None)),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let document_id = serde_json::from_value(reply["document_id"].clone()).unwrap();
+    assert!(find_summary(&pool, document_id).await.unwrap().is_none());
+    let section = |summary: &str| SectionSummary {
+        title: "Results".into(),
+        summary: summary.into(),
+    };
+    let mut summary = PdfSummary {
+        document_id,
+        document_summary: "Example summary".into(),
+        section_summaries: vec![section("Z first"), section("A second")],
+    };
+    save_summary(&pool, &summary).await.unwrap();
+    save_summary(&pool, &summary).await.unwrap();
+    assert_eq!(
+        find_summary(&pool, document_id).await.unwrap().unwrap(),
+        summary
+    );
+    sqlx::query("ALTER TABLE section_summaries ADD CONSTRAINT reject_replacement CHECK (summary <> 'Replacement')")
+    .execute(&pool)
+    .await
+    .unwrap();
+    let replacement = PdfSummary {
+        document_id,
+        document_summary: "Replacement".into(),
+        section_summaries: vec![section("Replacement")],
+    };
+    assert!(save_summary(&pool, &replacement).await.is_err());
+    assert_eq!(
+        find_summary(&pool, document_id).await.unwrap().unwrap(),
+        summary
+    );
+    sqlx::query("ALTER TABLE section_summaries DROP CHECK reject_replacement")
+        .execute(&pool)
+        .await
+        .unwrap();
+    save_summary(&pool, &replacement).await.unwrap();
+    assert_eq!(
+        find_summary(&pool, document_id).await.unwrap().unwrap(),
+        replacement
+    );
+    summary.section_summaries.clear();
+    save_summary(&pool, &summary).await.unwrap();
+    assert_eq!(
+        find_summary(&pool, document_id).await.unwrap().unwrap(),
+        summary
+    );
+}

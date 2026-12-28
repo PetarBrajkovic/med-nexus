@@ -172,6 +172,16 @@ async fn unknown_api_path_is_404_not_index() {
 }
 
 #[tokio::test]
+async fn pdf_upload_is_not_mounted_in_production() {
+    let res = send(Method::POST, "/api/documents/pdf").await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        res.body,
+        r#"{"error":{"code":"not_found","message":"Not found."}}"#
+    );
+}
+
+#[tokio::test]
 async fn api_prefix_never_reads_from_disk() {
     let res = get("/api/secret.txt").await;
 

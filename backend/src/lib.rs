@@ -3,6 +3,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 mod imports;
+pub mod pdf_upload;
 pub mod python;
 mod routes;
 mod search;

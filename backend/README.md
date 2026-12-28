@@ -129,3 +129,101 @@ Already indexed articles count as `skipped` and are not fetched again. On
 without looking up related articles again. If expansion fails, the job is
 `interrupted` with zero total and nothing imported. Retry returns `409`
 (`import_unresolved`); submit a new import instead.
+
+## Browser PDF upload (#74; not mounted until #77)
+
+The upload subrouter implements `POST /api/documents/pdf`. Submit exactly one
+multipart field named `file`: a nonempty PDF of at most **20,971,520 bytes**
+(20 MiB), with `Content-Type: application/pdf` on the part. If the part has no
+MIME header, a case-insensitive `.pdf` filename extension is required. The
+multipart parser's read budget allows a further 16 KiB for framing. Rust
+checks the PDF header, end marker and cross-reference pointer without
+extracting or decompressing content. Python extraction remains authoritative
+for readability and text availability. No patient data, OCR or user-private
+library: uploaded PDFs go into the shared knowledge base.
+
+`202 Accepted` (after storage and MySQL commit):
+
+```json
+{"job_id":42,"document_id":"95f1a3bf-8f20-47ff-9ad7-9568e25b6dc3"}
+```
+
+A rejected file or malformed form returns `422` (`bad_request`); oversize
+returns `413` (`upload_too_large`); storage or registration errors return `500`
+(`internal_error`). All use the standard `{"error":{"code":"…","message":"…"}}`
+envelope. The client filename is display metadata only. Do not send it back
+as HTML, use it as a path or include it in diagnostic logs.
+
+### Proposed F7 contract (#77/#78)
+
+Poll `GET /api/imports/42`, using the existing job response plus `document_id`,
+`document_status` and `error` for PDF jobs only. A single PDF has `total: 1`,
+`skipped: 0`. Keep polling while `queued` or `running`; stop on `completed`
+or `interrupted`. `finished_at` is `null` until terminal; `started_at` is the
+registration timestamp until the worker claims the job. Successful completion
+means the summaries are saved; check `failed` even on `completed`.
+
+Example terminal extraction failure (`200 OK`):
+
+```json
+{
+  "id":42,"kind":"pdf","status":"completed","total":1,
+  "indexed":0,"failed":1,"skipped":0,
+  "started_at":"2026-07-01T12:00:00Z","finished_at":"2026-07-01T12:00:02Z",
+  "document_id":"95f1a3bf-8f20-47ff-9ad7-9568e25b6dc3",
+  "document_status":"failed",
+  "error":{"code":"pdf_unreadable","message":"Upload a readable PDF with selectable text. OCR is not supported."}
+}
+```
+
+`document_status` is `pending`, `indexed` or `failed`. `error` is `null` when
+no failure is reported. Use Rust-defined safe errors, not upstream error
+bodies, local paths or database errors. A missing job returns `404`.
+
+`POST /api/imports/42/retry` needs no body. For an interrupted job or a retryable
+failure, requeue the **same** job/document with the saved file and return `202`
+with the upload response shape above. Begin polling again. Return `409`
+(`job_running`) if queued/running, `409` (`job_not_retryable`) if the job
+succeeded or the user must upload a replacement (e.g. unreadable or missing
+file), and `404` for an unknown job. Keep PubMed status and retry unchanged.
+
+`GET /api/documents/95f1a3bf-8f20-47ff-9ad7-9568e25b6dc3/summary` returns `200`
+with persisted summaries in order, or `404` (`not_found`) when no PDF summary
+is available. Label these as generated summaries, not original evidence.
+
+```json
+{
+  "document_id":"95f1a3bf-8f20-47ff-9ad7-9568e25b6dc3",
+  "document_summary":"Example document summary.",
+  "section_summaries":[{"title":"Page 1","summary":"Example page summary."}]
+}
+```
+
+### Worker handoff and storage
+
+- Mount `pdf_upload::router` under `/api` only once job processing and retry are
+  connected. Pass `pdf_upload::UPLOADS_DIR` (`data/uploads`, relative to the
+  backend working directory) and keep it outside the SPA's static tree. Apply
+  the session and Origin rules from ADR 0003 when wiring browser auth.
+- Registration writes a `queued` job (`params.document_id`) and a `pending`
+  document in one transaction. The staged file is synced and published without
+  overwriting an existing file before committing both rows. Restart recovery
+  interrupts `running` jobs only; the worker must claim `queued` jobs durably.
+- The file and MySQL are not one transaction. Failures before publishing leave
+  no committed rows or final file. A crash or ambiguous commit after publishing
+  can leave an unreferenced file. Keep the file if the commit outcome is unknown;
+  reconcile UUID files against committed rows before deleting them. A retry after
+  a lost HTTP response can create a separate upload.
+- Send the saved bytes to Python `POST /pdf/extract` as multipart `file`.
+  For example: `{"page_count":2,"pages":[{"page":1,"text":"Example"},{"page":2,"text":""}],"sections":[]}`.
+  Preserve 1-based page numbers and blank pages. An unreadable PDF can return
+  Python `422` with `{"detail":"Unreadable PDF"}`; map that to a safe Rust
+  failure rather than relaying the body. If reliable sections are unavailable,
+  use nonblank pages as the summarization sections.
+- `db::pdf::save_summary` replaces ordered section rows and the document summary
+  atomically; retries cannot append duplicates. PubMed abstracts skip this path.
+
+For a local demo before #77, run `SQLX_OFFLINE=true cargo test --test pdf_upload`
+from `backend/` with the disposable SQLx test configuration. It exercises the
+multipart route, files, registered rows and summary round-trip without exposing
+an upload endpoint in the running application.
