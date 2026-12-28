@@ -21,6 +21,7 @@ def pdf_bytes(
     password: str | None = None,
     bookmarks: tuple[tuple[str, int], ...] = (),
     to_unicode: bytes | None = None,
+    malformed_bookmark: str | None = None,
 ) -> bytes:
     writer = PdfWriter()
     for content in page_content:
@@ -42,6 +43,9 @@ def pdf_bytes(
         page.replace_contents(stream)
     for title, page in bookmarks:
         writer.add_outline_item(title=title, page_number=page)
+    if malformed_bookmark is not None:
+        bookmark = writer.add_outline_item(title=malformed_bookmark, page_number=0)
+        bookmark.get_object()["/A"]["/D"][0] = NameObject("/NotAPage")
     if password is not None:
         writer.encrypt(password)
     data = BytesIO()
@@ -112,6 +116,17 @@ def test_bookmarks_need_an_unambiguous_extracted_heading_on_the_destination_page
     ]
 
 
+def test_malformed_bookmark_preserves_page_fallback(client):
+    data = pdf_bytes(text("Study design", "Measure distance."), b"", malformed_bookmark="Study design")
+    response = post_pdf(client, data)
+    assert response.status_code == 200
+    assert response.json() == {
+        "page_count": 2,
+        "pages": [{"page": 1, "text": "Study design\nMeasure distance."}, {"page": 2, "text": ""}],
+        "sections": [],
+    }
+
+
 @pytest.mark.parametrize("data, detail", [
     (b"", "PDF must not be empty"),
     (b"Not a PDF", "Unreadable PDF"),
@@ -149,6 +164,21 @@ def test_requires_exactly_one_file_field(client, files):
 ])
 def test_rejects_missing_or_malformed_multipart(client, kwargs):
     response = client.post("/pdf/extract", **kwargs)
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Expected one multipart file field named file"}
+
+
+def test_rejects_attachment_disposition_for_readable_pdf(client):
+    response = client.post(
+        "/pdf/extract",
+        content=(
+            b'--upload\r\nContent-Disposition: attachment; name="file"; filename="paper.pdf"\r\n'
+            b"Content-Type: application/pdf\r\n\r\n"
+            + pdf_bytes(text("Example"))
+            + b"\r\n--upload--\r\n"
+        ),
+        headers={"Content-Type": "multipart/form-data; boundary=upload"},
+    )
     assert response.status_code == 422
     assert response.json() == {"detail": "Expected one multipart file field named file"}
 

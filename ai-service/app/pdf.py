@@ -71,6 +71,9 @@ async def extract_upload(request: Request) -> PdfExtractResponse:
         file = form.get("file")
         if not isinstance(file, UploadFile):
             raise InvalidPdf("Expected one multipart file field named file")
+        dispositions = file.headers.getlist("content-disposition")
+        if len(dispositions) != 1 or parse_options_header(dispositions[0])[0] != b"form-data":
+            raise InvalidPdf("Expected one multipart file field named file")
         mime, _ = parse_options_header(file.content_type)
         if mime != b"application/pdf" and not (
             file.content_type is None and (file.filename or "").lower().endswith(".pdf")
@@ -117,7 +120,7 @@ def bookmark_titles(reader: PdfReader, page_count: int) -> dict[int, set[str]]:
                 index = reader.get_destination_page_number(entry)
                 if index is not None and 0 <= index < page_count:
                     titles[index + 1].add(" ".join(entry.title.split()).casefold())
-    except PDF_PARSE_ERRORS:
+    except (*PDF_PARSE_ERRORS, AssertionError):
         return {}
     return titles
 
