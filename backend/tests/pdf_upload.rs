@@ -21,14 +21,17 @@ use uuid::Uuid;
 const LIMIT: usize = 20_971_520;
 const BOUNDARY: &str = "test-boundary";
 
-fn sample_pdf_objects(version: &str) -> (Vec<u8>, Vec<usize>) {
+const CATALOG: &str = "<< /Type /Catalog /Pages 2 0 R >>";
+const CONTENTS: &str = "<< /Length 37 >>\nstream\nBT /F1 12 Tf 10 10 Td (Example) Tj ET\nendstream";
+
+fn sample_pdf_objects(version: &str, catalog: &str, contents: &str) -> (Vec<u8>, Vec<usize>) {
     let mut pdf = format!("%PDF-{version}\n").into_bytes();
     let mut offsets = Vec::new();
     for (index, content) in [
-        "<< /Type /Catalog /Pages 2 0 R >>",
+        catalog,
         "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-        "<< /Length 37 >>\nstream\nBT /F1 12 Tf 10 10 Td (Example) Tj ET\nendstream",
+        contents,
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ].into_iter().enumerate() {
         offsets.push(pdf.len());
@@ -38,7 +41,11 @@ fn sample_pdf_objects(version: &str) -> (Vec<u8>, Vec<usize>) {
 }
 
 fn sample_pdf(target_len: Option<usize>) -> Vec<u8> {
-    let (mut pdf, offsets) = sample_pdf_objects("1.4");
+    classic_pdf(CATALOG, CONTENTS, target_len)
+}
+
+fn classic_pdf(catalog: &str, contents: &str, target_len: Option<usize>) -> Vec<u8> {
+    let (mut pdf, offsets) = sample_pdf_objects("1.4", catalog, contents);
     let mut xref = b"xref\n0 6\n0000000000 65535 f \n".to_vec();
     for offset in offsets {
         writeln!(xref, "{offset:010} 00000 n ").unwrap();
@@ -224,14 +231,99 @@ async fn invalid_startxref_targets_never_write(pool: MySqlPool) {
 }
 
 #[sqlx::test]
-async fn accepts_xref_stream_with_compact_dictionary(pool: MySqlPool) {
+async fn invalid_trailer_or_catalog_never_writes(pool: MySqlPool) {
     let temp = TempDir::new().unwrap();
-    let (mut file, mut offsets) = sample_pdf_objects("1.5");
+    let valid = sample_pdf(None);
+    let trailer = valid
+        .windows(8)
+        .position(|bytes| bytes == b"trailer\n")
+        .unwrap();
+    let startxref = valid
+        .windows(9)
+        .position(|bytes| bytes == b"startxref")
+        .unwrap();
+    for dictionary in [
+        "<< /Size 6 /Root 1 0 R",
+        "<< /Size 6 >>",
+        "<< /Size 6 /Root 5 0 R >>",
+        "<< /Size 6 /Root 1 1 R >>",
+    ] {
+        let mut file = valid[..trailer].to_vec();
+        writeln!(file, "trailer\n{dictionary}").unwrap();
+        file.extend_from_slice(&valid[startxref..]);
+        let result = upload(
+            router(&pool, temp.path()),
+            pdf_part(&file),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert_eq!(result["error"]["code"], "bad_request");
+    }
+    assert_counts(&pool, 0).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[sqlx::test]
+async fn catalog_with_missing_page_tree_never_writes(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let file = classic_pdf("<< /Type /Catalog /Pages 6 0 R >>", CONTENTS, None);
+    let result = upload(
+        router(&pool, temp.path()),
+        pdf_part(&file),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(result["error"]["code"], "bad_request");
+    assert_counts(&pool, 0).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[sqlx::test]
+async fn page_content_is_not_decoded_at_upload(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let file = classic_pdf(
+        CATALOG,
+        "<< /Length 4 /Filter /FlateDecode >>\nstream\ndata\nendstream",
+        None,
+    );
+    upload(
+        router(&pool, temp.path()),
+        pdf_part(&file),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_counts(&pool, 1).await;
+}
+
+#[sqlx::test]
+async fn catalog_over_nesting_budget_never_writes(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let catalog = format!(
+        "<< /Type /Catalog /Pages 2 0 R /Example {}0{} >>",
+        "[".repeat(80),
+        "]".repeat(80)
+    );
+    let file = classic_pdf(&catalog, CONTENTS, None);
+    let result = upload(
+        router(&pool, temp.path()),
+        pdf_part(&file),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(result["error"]["code"], "bad_request");
+    assert_counts(&pool, 0).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+fn xref_stream_pdf(type_entry: &str) -> Vec<u8> {
+    let (mut file, mut offsets) = sample_pdf_objects("1.5", CATALOG, CONTENTS);
     let xref_offset = file.len();
     offsets.push(xref_offset);
-    file.extend_from_slice(
-        b"6 0 obj\n<</Size 7/Root 1 0 R/W[1 2 2]/Type/XRef/Length 35>>\nstream\n",
-    );
+    write!(
+        file,
+        "6 0 obj\n<</Size 7/Root 1 0 R/W[1 2 2]{type_entry}/Length 35>>\nstream\n"
+    )
+    .unwrap();
     file.extend_from_slice(&[0, 0, 0, 255, 255]);
     for offset in offsets {
         file.push(1);
@@ -243,6 +335,37 @@ async fn accepts_xref_stream_with_compact_dictionary(pool: MySqlPool) {
         "\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n"
     )
     .unwrap();
+    file
+}
+
+#[sqlx::test]
+async fn accepts_xref_stream_with_escaped_names(pool: MySqlPool) {
+    let file = xref_stream_pdf("/Ty#70e/X#52ef");
+    if let Some(path) = std::env::var_os("MEDNEXUS_PDF_FIXTURE_OUT") {
+        fs::File::create_new(path)
+            .unwrap()
+            .write_all(&file)
+            .unwrap();
+    }
+    let temp = TempDir::new().unwrap();
+    let reply = upload(
+        router(&pool, temp.path()),
+        pdf_part(&file),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let id = reply["document_id"].as_str().unwrap();
+    assert_eq!(
+        fs::read(temp.path().join(format!("{id}.pdf"))).unwrap(),
+        file
+    );
+    assert_counts(&pool, 1).await;
+}
+
+#[sqlx::test]
+async fn accepts_xref_stream_with_compact_dictionary(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let file = xref_stream_pdf("/Type/XRef");
 
     let reply = upload(
         router(&pool, temp.path()),

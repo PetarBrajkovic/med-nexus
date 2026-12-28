@@ -9,6 +9,8 @@ axum = { version = "0.8.9", features = ["multipart"] }
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 dotenvy = "0.15.7"
 indexmap = "2"
+laminapdf-cos = { version = "0.9", default-features = false }
+laminapdf-syntax = { version = "0.9", default-features = false }
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0.229", features = ["derive"] }
