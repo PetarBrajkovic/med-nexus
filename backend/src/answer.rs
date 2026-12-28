@@ -1,0 +1,160 @@
+use std::collections::{HashMap, HashSet};
+
+use axum::{
+    Json,
+    extract::{State, rejection::JsonRejection},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    AppState,
+    db::documents,
+    error::AppError,
+    python::{AnswerResponse, Citation, KeyFinding, PythonError, SearchChunk},
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Question {
+    question: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Answer {
+    abstained: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    answer: Option<String>,
+    key_findings: Vec<KeyFinding>,
+    citations: Vec<EnrichedCitation>,
+    chunks: Vec<SearchChunk>,
+}
+
+#[derive(Serialize)]
+struct EnrichedCitation {
+    #[serde(flatten)]
+    citation: Citation,
+    title: String,
+    pmid: Option<String>,
+    url: Option<String>,
+}
+
+pub(crate) async fn answer(
+    State(state): State<AppState>,
+    body: Result<Json<Question>, JsonRejection>,
+) -> Result<Json<Answer>, AppError> {
+    let Json(request) = body.map_err(|error| AppError::BadRequest(error.to_string()))?;
+    if request.question.trim().is_empty() {
+        return Err(AppError::BadRequest("expected a question".into()));
+    }
+
+    let response = state.python.answer(&request.question).await?;
+    validate(&response)?;
+
+    let ids: Vec<_> = response
+        .citations
+        .iter()
+        .map(|citation| citation.document_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let metadata: HashMap<_, _> = documents::evidence_metadata(&state.pool, &ids)
+        .await?
+        .into_iter()
+        .map(|doc| (doc.id, doc))
+        .collect();
+    let mut citations = Vec::with_capacity(response.citations.len());
+    for citation in response.citations {
+        let doc = metadata
+            .get(&citation.document_id)
+            .ok_or(PythonError::InvalidAnswer("citation document is missing"))?;
+        let url = doc
+            .pmid
+            .as_ref()
+            .map(|pmid| format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/"));
+        citations.push(EnrichedCitation {
+            citation,
+            title: doc.title.clone(),
+            pmid: doc.pmid.clone(),
+            url,
+        });
+    }
+
+    Ok(Json(Answer {
+        abstained: response.abstained,
+        reason: response.reason,
+        answer: response.answer,
+        key_findings: response.key_findings,
+        citations,
+        chunks: response.chunks,
+    }))
+}
+
+fn validate(response: &AnswerResponse) -> Result<(), PythonError> {
+    use PythonError::InvalidAnswer;
+
+    if response.abstained {
+        if response.reason.as_deref() != Some("insufficient_evidence")
+            || response.answer.is_some()
+            || !response.key_findings.is_empty()
+            || !response.citations.is_empty()
+        {
+            return Err(InvalidAnswer("inconsistent abstention"));
+        }
+        return Ok(());
+    }
+
+    let text = response
+        .answer
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .ok_or(InvalidAnswer("answer text is missing"))?;
+    if response.reason.is_some() {
+        return Err(InvalidAnswer("answered response has an abstention reason"));
+    }
+
+    let mut chunks = HashSet::new();
+    for chunk in &response.chunks {
+        if !chunks.insert((chunk.document_id, chunk.chunk_index)) {
+            return Err(InvalidAnswer("duplicate chunk reference"));
+        }
+    }
+    let mut markers = HashSet::new();
+    for citation in &response.citations {
+        if citation.marker == 0 || !markers.insert(citation.marker) {
+            return Err(InvalidAnswer("invalid or duplicate citation marker"));
+        }
+        if !chunks.contains(&(citation.document_id, citation.chunk_index)) {
+            return Err(InvalidAnswer("citation chunk is missing"));
+        }
+    }
+
+    let mut cited_inline = false;
+    for marker in text
+        .split('[')
+        .skip(1)
+        .filter_map(|part| part.split_once(']').map(|(marker, _)| marker))
+        .filter(|marker| !marker.is_empty() && marker.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        if !marker
+            .parse::<u32>()
+            .is_ok_and(|marker| markers.contains(&marker))
+        {
+            return Err(InvalidAnswer("unknown inline citation marker"));
+        }
+        cited_inline = true;
+    }
+    if !cited_inline {
+        return Err(InvalidAnswer("answer has no inline citations"));
+    }
+    for finding in &response.key_findings {
+        if finding
+            .citations
+            .iter()
+            .any(|marker| !markers.contains(marker))
+        {
+            return Err(InvalidAnswer("unknown finding citation marker"));
+        }
+    }
+    Ok(())
+}

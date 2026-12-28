@@ -92,7 +92,7 @@ pub struct SearchResponse {
     pub chunks: Vec<SearchChunk>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct SearchChunk {
     pub document_id: Uuid,
     pub chunk_index: u32,
@@ -100,4 +100,34 @@ pub struct SearchChunk {
     pub page: Option<u32>,
     pub section: Option<String>,
     pub score: f64,
+}
+
+#[derive(Serialize)]
+pub(super) struct AnswerRequest<'a> {
+    pub question: &'a str,
+    pub top_k: u32,
+    pub use_retrieval: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnswerResponse {
+    pub abstained: bool,
+    pub reason: Option<String>,
+    pub answer: Option<String>,
+    pub key_findings: Vec<KeyFinding>,
+    pub citations: Vec<Citation>,
+    pub chunks: Vec<SearchChunk>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct KeyFinding {
+    pub text: String,
+    pub citations: Vec<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Citation {
+    pub marker: u32,
+    pub document_id: Uuid,
+    pub chunk_index: u32,
 }

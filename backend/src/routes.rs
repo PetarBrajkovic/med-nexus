@@ -10,7 +10,7 @@ use tower_http::{
 };
 use tracing::Level;
 
-use crate::{AppState, db, error::AppError, imports, search};
+use crate::{AppState, answer, db, error::AppError, imports, search};
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -29,6 +29,7 @@ pub fn app(state: AppState) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/search", post(search::search))
+        .route("/answer", post(answer::answer))
         .route("/imports/pubmed", post(imports::pubmed))
         .route("/imports/{id}", get(imports::status))
         .route("/imports/{id}/retry", post(imports::retry))
