@@ -63,7 +63,7 @@ async fn upload(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
         }
     };
-    if field.name() != Some("file") || !media_type_ok {
+    if field.name() != Some("file") || name.is_none() || !media_type_ok {
         return Err(invalid_upload());
     }
     let original_filename = name
