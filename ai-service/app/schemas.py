@@ -14,6 +14,7 @@ from pydantic import (
 UInt32 = Annotated[int, Field(strict=True, ge=0, le=2**32 - 1)]
 PositiveUInt32 = Annotated[UInt32, Field(gt=0)]
 NonBlank = Annotated[str, StringConstraints(pattern=r"\S")]
+Decision = Literal["yes", "no", "maybe"]
 
 
 class HealthResponse(BaseModel):
@@ -127,6 +128,8 @@ class AnswerRequest(BaseModel):
 
 
 class KeyFinding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     text: NonBlank
     citations: list[PositiveUInt32]
 
@@ -143,7 +146,7 @@ class Answered(BaseModel):
     key_findings: list[KeyFinding]
     citations: list[Citation]
     chunks: list[SearchChunk]
-    decision: Literal["yes", "no", "maybe"] | None = None
+    decision: Decision | None = None
 
 
 class Abstained(BaseModel):

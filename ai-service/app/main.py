@@ -9,11 +9,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from qdrant_client.http.exceptions import ApiException
 
+from .answer import answer, score_cutoff
 from .indexing import index_document
 from .ollama import MODEL, OLLAMA_URL, OllamaClient, OllamaUnavailable
 from .pubmed import InvalidInput, PubmedClient, PubmedUnavailable
 from .qdrant import ChunkStore, IncompatibleCollection
 from .schemas import (
+    AnswerRequest,
+    AnswerResponse,
     FetchRequest,
     FetchResponse,
     HealthResponse,
@@ -32,6 +35,7 @@ logger = logging.getLogger("mednexus")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.setLevel(os.getenv("LOG_LEVEL", "INFO").upper())
+    app.state.answer_cutoff = score_cutoff()
     async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
         app.state.pubmed = PubmedClient(client)
         app.state.ollama = OllamaClient(client)
@@ -136,3 +140,9 @@ def delete_document(document_id: UUID, request: Request):
 @app.post("/search")
 def search_chunks(body: SearchRequest, request: Request) -> SearchResponse:
     return search(request.app.state.store, body)
+
+
+@app.post("/answer", response_model_exclude_unset=True)
+async def answer_question(body: AnswerRequest, request: Request) -> AnswerResponse:
+    state = request.app.state
+    return await answer(state.store, state.ollama, body, state.answer_cutoff)
