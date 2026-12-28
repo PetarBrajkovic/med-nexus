@@ -62,7 +62,7 @@ function AnswerResult(props: { response: AnswerResponse; id: string }) {
       )}
       {evidence.length > 0 && (
         <section aria-labelledby={`${id}-evidence`}>
-          <h2 id={`${id}-evidence`}>{response.abstained ? "Low-scoring evidence" : "Original evidence"}</h2>
+          <h2 id={`${id}-evidence`}>{response.abstained ? "Retrieved evidence" : "Original evidence"}</h2>
           <ul class="evidence-list">
             {evidence.map((item, index) => {
               const { chunk } = item;

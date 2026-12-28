@@ -134,14 +134,14 @@ it("clears stale answers, keeps the disclaimer, and distinguishes abstention fro
   update({ kind: "result", response: abstention });
   expect(screen.getByRole("status").textContent).toMatch(/Insufficient evidence/);
   expect(screen.getByRole("alert").textContent).toBe("");
-  const weakEvidence = within(screen.getByRole("region", { name: "Low-scoring evidence" }));
+  const weakEvidence = within(screen.getByRole("region", { name: "Retrieved evidence" }));
   expect(weakEvidence.getByText("Weak original evidence.")).toBeTruthy();
   expect(weakEvidence.getByText("Score: 0.12")).toBeTruthy();
   expect(weakEvidence.queryByRole("link")).toBeNull();
 
   update({ kind: "result", response: { ...abstention, chunks: [] } });
   expect(screen.getByRole("status").textContent).toMatch(/Insufficient evidence/);
-  expect(screen.queryByRole("region", { name: "Low-scoring evidence" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Retrieved evidence" })).toBeNull();
 
   update({ kind: "error", message: "The AI service is not responding." });
   expect(screen.getByRole("status").textContent).toBe("");
