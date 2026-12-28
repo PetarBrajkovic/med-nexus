@@ -15,8 +15,12 @@ also returned 200 and one page reading `Example` over live Python HTTP.
 Fourth review: `057e56d` rejects corrupt Flate page streams instead of reporting
 blank evidence. `46d1065` checks the page-tree root and records that Multer
 uses the last disposition header; Python rejects duplicates.
-All suites and the live extraction check below were repeated
-on the combined fixes.
+Fifth review: `19b354f` and `ddf6566` reject damaged page trees before citation
+numbering and align missing-MIME suffix handling. Rust caps trees at 64 levels
+and 10,000 nodes. Python rejects unsupported page-content filters rather than
+silently losing evidence (see fixture notes). Workers separately verified all
+three listed PLOS articles through Rust storage and live Python extraction.
+All suites and the live extraction check below were repeated on the combined fixes.
 
 ## Read in ingest order
 
@@ -42,12 +46,12 @@ on the combined fixes.
 From the respective service directories, follow their READMEs for setup.
 
 - Python 3.14 venv, requirements, `pip check`, `python -m pytest -q` with
-  `QDRANT_TEST_URL` on disposable Qdrant: 175 passed. Live Uvicorn multipart
+  `QDRANT_TEST_URL` on disposable Qdrant: 183 passed. Live Uvicorn multipart
   test: 200 with blank page 2 and Methods on page 3; 422 for malformed,
   blank and encrypted inputs. Try `/pdf/extract` at `/docs` with a public PDF.
 - Rust with SQLX_OFFLINE=true and SQLx disposable MySQL grants: `cargo fmt --check`,
   `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`
-  passed (91 tests). `cargo test --test pdf_upload` demonstrates registration,
+  passed (95 tests). `cargo test --test pdf_upload` demonstrates registration,
   rollback and summary persistence. Production upload remains 404.
 - Frontend `npm ci`, `npm test` (64 passed), `npm exec -- tsc --noEmit` and
   `npm run build` passed. `npm test -- UploadForm.test.tsx` exercises the form.
