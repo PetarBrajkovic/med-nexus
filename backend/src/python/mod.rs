@@ -133,7 +133,8 @@ impl PythonClient {
                 top_k: 8,
                 use_retrieval: true,
             });
-        self.send(request).await
+        let contract::JsonObject(answer) = self.send(request).await?;
+        Ok(answer)
     }
 
     async fn post<T: DeserializeOwned>(
