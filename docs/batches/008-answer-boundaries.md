@@ -22,3 +22,7 @@ Integration used the S1 stack helpers with disposable MySQL and Qdrant. Rust ser
 ## Review corrections
 
 The initial review blocked on uncited findings and incomplete contract examples. #68 `9a32b9a` rejects empty finding references with 502 before any lookup. #67 `26c9bb9` aligns the health and answer examples in `docs/api-contract.md` with the wire format and checks them without repairing their data. Rust fmt, Clippy, build, all 68 Rust and 96 Python tests and the isolated live checks passed again; frontend was unchanged.
+
+The second review cleared both original findings. #69 `94bcb5b` fixes link rendering on browsers without `URL.parse`; the frontend rerun passed 38 tests and the production build. The regression simulates the missing API in jsdom.
+
+**Blocked pending recovery:** [#68 review follow-up](https://github.com/PetarBrajkovic/med-nexus/issues/68#issuecomment-8151947663). Require object-only question input and an explicit `answer: null` on upstream abstention. The Rust correction allowance is exhausted. Resume from `batch/008/68` at `9a32b9a` only with further authorization, then reintegrate, verify and review before approval.
