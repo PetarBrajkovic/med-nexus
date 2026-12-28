@@ -2,7 +2,9 @@ fastapi==0.168.4
 fastembed==0.10.0
 httpx==0.29.0
 pydantic==2.14.4
+pypdf==7.4.2
 pytest==9.2.0
+python-multipart==0.0.37
 qdrant-client==1.21.0
 tokenizers==0.23.3
 uvicorn==0.58.0
