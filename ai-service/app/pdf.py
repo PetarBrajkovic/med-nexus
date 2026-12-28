@@ -1,5 +1,6 @@
 import logging
 import re
+from binascii import unhexlify
 from collections import Counter, defaultdict
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import contextmanager
@@ -9,10 +10,9 @@ from zlib import error as ZlibError
 
 from pypdf import PageObject, PdfReader, get_configuration
 from pypdf.errors import DependencyError, PdfReadError, PyPdfError
-from pypdf.filters import Predictor, decode_stream_data
 from pypdf.generic import (
     ArrayObject, ContentStream, Destination, DictionaryObject, EncodedStreamObject,
-    NameObject, NullObject, StreamObject,
+    NameObject, NullObject, NumberObject, PdfObject, StreamObject,
 )
 from python_multipart.multipart import parse_options_header
 from starlette.concurrency import run_in_threadpool
@@ -33,6 +33,8 @@ CONTENTS = NameObject("/Contents")
 FILTER = NameObject("/Filter")
 DECODE_PARMS = NameObject("/DecodeParms")
 FLATE_FILTERS = {"/FlateDecode", "/Fl"}
+HEX_FILTERS = {"/ASCIIHexDecode", "/AHx"}
+PDF_WHITESPACE = b"\0\t\n\f\r "
 SURROGATE = re.compile(r"[\ud800-\udfff]")
 HEADING = re.compile(
     r"(?:[0-9]+(?:\.[0-9]+)*\.?\s+)?"
@@ -107,68 +109,55 @@ def readable_pdf() -> Iterator[None]:
         raise InvalidPdf("Unreadable PDF") from None
 
 
-class StrictPageContentStream(EncodedStreamObject):
+class StrictPageContentStream(StreamObject):
     def __init__(self, source: EncodedStreamObject) -> None:
         super().__init__()
-        self.update(source)
-        self._data = source._data
+        self.source = source
 
     def get_data(self) -> bytes:
-        filters = self[FILTER]
+        source = self.source
+        filters = source[FILTER]
         filters = filters if isinstance(filters, ArrayObject) else (filters,)
-        if not all(isinstance(name, NameObject) for name in filters):
-            raise PdfReadError("Invalid content stream filters")
-        if not FLATE_FILTERS.intersection(filters):
-            return super().get_data()
-
         config = get_configuration()
-        if len(filters) > config.stream_filters_maximum_length:
-            raise PdfReadError("Too many content stream filters")
-        params = self[DECODE_PARMS] if DECODE_PARMS in self else NullObject()
-        if isinstance(params, NullObject):
-            params = (params,) * len(filters)
-        elif not isinstance(params, ArrayObject):
-            params = (params,)
+        if not 1 <= len(filters) <= min(2, config.stream_filters_maximum_length):
+            raise PdfReadError("Unsupported page content filter chain")
+        filters = tuple(name.get_object() for name in filters)
+        if not all(isinstance(name, NameObject) for name in filters):
+            raise PdfReadError("Invalid page content filter name")
 
-        if len(params) != len(filters):
-            raise PdfReadError("Invalid content stream decode parameters")
+        params = source[DECODE_PARMS] if DECODE_PARMS in source else NullObject()
+        if not isinstance(params, NullObject):
+            params = params if isinstance(params, ArrayObject) else (params,)
+            if len(params) != len(filters) or any(
+                not isinstance(option, NullObject) and (type(option) is not DictionaryObject or option)
+                for option in (value.get_object() for value in params)
+            ):
+                raise PdfReadError("Unsupported page content decode parameters")
 
-        data = self._data
-        work = 0
-        for name, options in zip(filters, params, strict=True):
-            work += len(data)
-            remaining = config.stream_decoding_work_maximum_length - work
-            if remaining <= 0:
-                raise PdfReadError("Content stream exceeds decoding work limit")
-            if name in FLATE_FILTERS:
-                limit = min(remaining, MAX_FLATE_BYTES, config.zlib_maximum_output_length or MAX_FLATE_BYTES)
-                inflater = decompressobj()
-                data = inflater.decompress(data, limit)
-                if not inflater.eof or inflater.unused_data.strip(b"\0\t\n\f\r "):
-                    raise PdfReadError("Incomplete or invalid Flate stream")
-                options = options.get_object()
-                if isinstance(options, NullObject):
-                    options = DictionaryObject()
-                if not isinstance(options, DictionaryObject):
-                    raise PdfReadError("Invalid Flate decode parameters")
-                data = Predictor(options).decode(data)
-            else:
-                stage = EncodedStreamObject()
-                stage.update(self)
-                stage[FILTER] = name
-                stage[DECODE_PARMS] = options
-                stage._data = data
-                data = decode_stream_data(stage)
-            work += len(data)
-            if work > config.stream_decoding_work_maximum_length:
-                raise PdfReadError("Content stream exceeds decoding work limit")
-        return data
+        data = source._data
+        if filters[0] in HEX_FILTERS:
+            encoded, eod, tail = data.partition(b">")
+            if not eod or tail.strip(PDF_WHITESPACE):
+                raise PdfReadError("Incomplete or invalid ASCIIHex stream")
+            encoded = encoded.translate(None, PDF_WHITESPACE)
+            data = unhexlify(encoded + b"0" if len(encoded) % 2 else encoded)
+            filters = filters[1:]
+            if not filters:
+                return data
+        if len(filters) != 1 or filters[0] not in FLATE_FILTERS:
+            raise PdfReadError("Unsupported page content filter chain")
+        limit = min(MAX_FLATE_BYTES, config.zlib_maximum_output_length or MAX_FLATE_BYTES)
+        inflater = decompressobj()
+        decoded = inflater.decompress(data, limit)
+        if not inflater.eof or inflater.unused_data.strip(PDF_WHITESPACE):
+            raise PdfReadError("Incomplete or invalid Flate stream")
+        return decoded
 
 
-def page_stream(stream: StreamObject | NullObject) -> StreamObject | NullObject:
+def page_stream(stream: PdfObject) -> StreamObject:
     if isinstance(stream, EncodedStreamObject):
         return StrictPageContentStream(stream)
-    if not isinstance(stream, (StreamObject, NullObject)):
+    if not isinstance(stream, StreamObject):
         raise PdfReadError("Invalid page content stream")
     return stream
 
@@ -191,6 +180,34 @@ def extract_page_text(page: PageObject, reader: PdfReader) -> str:
         page[CONTENTS] = original
 
 
+def page_tree_count(reader: PdfReader) -> int:
+    config = get_configuration()
+    seen: set[int] = set()
+
+    def visit(entry: PdfObject, depth: int) -> int:
+        if depth > config.page_tree_maximum_depth or len(seen) >= config.page_tree_maximum_entries:
+            raise PdfReadError("Page tree exceeds traversal limits")
+        node = entry.get_object()
+        if not isinstance(node, DictionaryObject) or isinstance(node, StreamObject) or id(node) in seen:
+            raise PdfReadError("Invalid or repeated page tree entry")
+        seen.add(id(node))
+        kind = node["/Type"]
+        if isinstance(kind, NameObject) and kind == "/Page" and depth and "/Kids" not in node:
+            return 1
+        if not isinstance(kind, NameObject) or kind != "/Pages":
+            raise PdfReadError("Invalid page tree node type")
+        kids = node["/Kids"]
+        count = node["/Count"]
+        if not isinstance(kids, ArrayObject) or not isinstance(count, NumberObject) or count < 0:
+            raise PdfReadError("Invalid page tree children or count")
+        actual = sum(visit(child, depth + 1) for child in kids)
+        if actual != count:
+            raise PdfReadError("Page tree count does not match its leaves")
+        return actual
+
+    return visit(reader.root_object["/Pages"], 0)
+
+
 def extract_pdf(source: BinaryIO) -> PdfExtractResponse:
     if source.read(5) != b"%PDF-":
         raise InvalidPdf("Unreadable PDF")
@@ -198,6 +215,9 @@ def extract_pdf(source: BinaryIO) -> PdfExtractResponse:
     with readable_pdf(), PdfReader(source, strict=True) as reader:
         if reader.is_encrypted:
             raise InvalidPdf("Encrypted PDF")
+        expected_pages = page_tree_count(reader)
+        if len(reader.pages) != expected_pages:
+            raise PdfReadError("Parser did not preserve page tree entries")
         page_texts = [extract_page_text(page, reader) for page in reader.pages]
         bookmarks = bookmark_titles(reader, len(page_texts))
     pages = [PdfPage(page=number, text=text.strip()) for number, text in enumerate(page_texts, 1)]
