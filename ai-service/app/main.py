@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from qdrant_client.http.exceptions import ApiException
 
 from .indexing import index_document
+from .ollama import MODEL, OLLAMA_URL, OllamaClient, OllamaUnavailable
 from .pubmed import InvalidInput, PubmedClient, PubmedUnavailable
 from .qdrant import ChunkStore, IncompatibleCollection
 from .schemas import (
@@ -33,6 +34,7 @@ async def lifespan(app: FastAPI):
     logger.setLevel(os.getenv("LOG_LEVEL", "INFO").upper())
     async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
         app.state.pubmed = PubmedClient(client)
+        app.state.ollama = OllamaClient(client)
         store = ChunkStore()
         app.state.store = store
         with closing(store.client):
@@ -69,6 +71,11 @@ async def unavailable(request: Request, exc: PubmedUnavailable):
     return JSONResponse({"detail": str(exc)}, status_code=503)
 
 
+@app.exception_handler(OllamaUnavailable)
+async def ollama_unavailable(request: Request, exc: OllamaUnavailable):
+    return JSONResponse({"detail": str(exc)}, status_code=503)
+
+
 @app.post("/pubmed/resolve")
 async def resolve(body: ResolveRequest, request: Request) -> ResolveResponse:
     pmids = await request.app.state.pubmed.resolve(body.root)
@@ -92,11 +99,18 @@ async def reachable(client: httpx.AsyncClient, url: str) -> bool:
 @app.get("/health")
 async def health(request: Request) -> HealthResponse:
     async with httpx.AsyncClient(trust_env=False, timeout=1) as client:
-        qdrant, ollama = await asyncio.gather(
+        qdrant, ollama, model_installed = await asyncio.gather(
             reachable(client, f"{request.app.state.store.url}/healthz"),
-            reachable(client, "http://127.0.0.1:11434/api/version"),
+            reachable(client, f"{OLLAMA_URL}/api/version"),
+            request.app.state.ollama.model_installed(),
         )
-    return HealthResponse(status="ok", qdrant=qdrant, ollama=ollama)
+    return HealthResponse(
+        status="ok",
+        qdrant=qdrant,
+        ollama=ollama,
+        ollama_model=MODEL,
+        ollama_model_ready=ollama and model_installed,
+    )
 
 
 @app.exception_handler(IncompatibleCollection)
