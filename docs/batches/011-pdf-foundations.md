@@ -5,8 +5,11 @@ Base `31cb83e30ea824e54f3b34c6fb92e70b3035f2d6`. Included #73 `735b848`, #74
 
 Review corrections: #73 `0dee937` rejects multipart requests without a closing
 boundary; #74 `7710b55` rejects plain fields without a filename before storage.
-Both regressions reproduced before correction and now return 422. All suites
-and the live extraction check below were repeated on the combined fixes.
+Both regressions reproduced before correction and now return 422. A second review led to
+`7962f78` (preserve readable pages on damaged bookmarks) and `7efdabe`
+(screen classic and stream cross-reference targets). Both services now reject
+attachment parts. All suites and the live extraction check below were repeated
+on the combined fixes.
 
 ## Read in ingest order
 
@@ -32,12 +35,12 @@ and the live extraction check below were repeated on the combined fixes.
 From the respective service directories, follow their READMEs for setup.
 
 - Python 3.14 venv, requirements, `pip check`, `python -m pytest -q` with
-  `QDRANT_TEST_URL` on disposable Qdrant: 164 passed. Live Uvicorn multipart
+  `QDRANT_TEST_URL` on disposable Qdrant: 166 passed. Live Uvicorn multipart
   test: 200 with blank page 2 and Methods on page 3; 422 for malformed,
   blank and encrypted inputs. Try `/pdf/extract` at `/docs` with a public PDF.
 - Rust with SQLX_OFFLINE=true and SQLx disposable MySQL grants: `cargo fmt --check`,
   `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`
-  passed (81 tests). `cargo test --test pdf_upload` demonstrates registration,
+  passed (84 tests). `cargo test --test pdf_upload` demonstrates registration,
   rollback and summary persistence. Production upload remains 404.
 - Frontend `npm ci`, `npm test` (64 passed), `npm exec -- tsc --noEmit` and
   `npm run build` passed. `npm test -- UploadForm.test.tsx` exercises the form.
