@@ -148,6 +148,9 @@ fn validate(response: &AnswerResponse) -> Result<(), PythonError> {
         return Err(InvalidAnswer("answer has no inline citations"));
     }
     for finding in &response.key_findings {
+        if finding.citations.is_empty() {
+            return Err(InvalidAnswer("finding has no citations"));
+        }
         if finding
             .citations
             .iter()
