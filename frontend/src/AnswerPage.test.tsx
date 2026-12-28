@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, within } from "@solidjs/testing-library";
 import { flush } from "solid-js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -91,7 +91,7 @@ it("posts only the question to Rust and shows progress until the cited answer ar
   expect(input().readOnly).toBe(false);
 });
 
-it("clears a previous answer on submit and displays abstention with weak original evidence", async () => {
+it("clears a previous answer on submit and displays retrieved evidence when the model abstains despite an above-cutoff chunk", async () => {
   request.mockResolvedValueOnce(Response.json(answer));
   const respond = deferResponse();
   render(() => <App />);
@@ -101,10 +101,11 @@ it("clears a previous answer on submit and displays abstention with weak origina
   submit("What was omitted?");
   expect(screen.queryByRole("heading", { name: "Answer" })).toBeNull();
   expect(screen.queryByRole("heading", { name: "Original evidence" })).toBeNull();
-  respond(Response.json(abstention));
+  respond(Response.json({ ...abstention, chunks: [original] }));
   await screen.findByText(/Insufficient evidence in the knowledge base/);
-  expect(screen.getByRole("region", { name: "Low-scoring evidence" }).querySelector("blockquote")?.textContent)
-    .toBe(abstention.chunks[0].text);
+  const evidence = screen.getByRole("region", { name: "Retrieved evidence" });
+  expect(evidence.querySelector("blockquote")?.textContent).toBe(original.text);
+  expect(within(evidence).getByText("Score: 0.87")).toBeTruthy();
   expect(screen.getByRole("alert").textContent).toBe("");
   expect(screen.getByText("Question submitted: What was omitted?")).toBeTruthy();
 });
