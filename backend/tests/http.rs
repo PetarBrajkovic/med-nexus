@@ -430,6 +430,7 @@ async fn answer_rejects_invalid_references_and_inconsistent_states_before_mysql(
         ("/answer", json!("The study measured sleep [99].")),
         ("/answer", json!("The study measured sleep.")),
         ("/key_findings/0/citations/0", json!(99)),
+        ("/key_findings/0/citations", json!([])),
     ] {
         let mut upstream = answered();
         upstream["reason"] = Value::Null;
