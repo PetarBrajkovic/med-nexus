@@ -1,11 +1,12 @@
 import asyncio
+from base64 import a85encode
 from io import BytesIO
 from zlib import compress, compressobj
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from pypdf import PdfWriter
+from pypdf import PdfWriter, apply_configuration
 from pypdf.generic import (
     ArrayObject, DecodedStreamObject, DictionaryObject, EncodedStreamObject, IndirectObject,
     NameObject, NullObject, NumberObject,
@@ -148,6 +149,72 @@ def flate_stream(data: bytes, *, hex_encoded: bool = False) -> EncodedStreamObje
     return stream
 
 
+def ascii85_stream(data: bytes, *, flate: bool = False, alias: bool = False) -> EncodedStreamObject:
+    stream = EncodedStreamObject()
+    ascii85 = NameObject("/A85" if alias else "/ASCII85Decode")
+    stream[NameObject("/Filter")] = (
+        ArrayObject([ascii85, NameObject("/FlateDecode")]) if flate else ascii85
+    )
+    stream._data = data
+    return stream
+
+
+@pytest.mark.parametrize("flate, alias", [(False, False), (True, False), (True, True)])
+def test_extracts_ascii85_page_content(client, flate, alias):
+    content = text("Example")
+    encoded = a85encode(compress(content) if flate else b"\0" * 4 + content, wrapcol=17)
+    stream = ascii85_stream(encoded + b"~>\r\n", flate=flate, alias=alias)
+
+    response = post_pdf(client, pdf_bytes(stream, b""))
+    assert response.status_code == 200
+    assert response.json() == {
+        "page_count": 2,
+        "pages": [{"page": 1, "text": "Example"}, {"page": 2, "text": ""}],
+        "sections": [],
+    }
+
+
+@pytest.mark.parametrize("data", [
+    b"!!!!!",
+    b"!!!!!~>junk",
+    b"!!!!!\v~>",
+    b"!!!!!!~>",
+    b"!z~>",
+    b"uuuuu~>",
+], ids=["missing-eod", "trailing-data", "non-pdf-whitespace", "single-final-digit", "misplaced-z", "overflow"])
+def test_rejects_corrupt_ascii85_after_readable_page(client, caplog, data):
+    response = post_pdf(client, pdf_bytes(text("Readable page"), ascii85_stream(data)))
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+    assert not any(record.exc_info for record in caplog.records)
+
+
+def test_rejects_truncated_flate_under_ascii85_after_readable_page(client):
+    stream = ascii85_stream(a85encode(compress(text("Missing evidence"))[:-1]) + b"~>", flate=True)
+    response = post_pdf(client, pdf_bytes(text("Readable page"), stream))
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+
+
+@pytest.mark.parametrize("encoded", [b"z" * 17, b"!!!!!" * 17], ids=["zero-shorthand", "ordinary-groups"])
+def test_preserves_ascii85_output_limit(client, encoded):
+    data = pdf_bytes(text("Readable page"), ascii85_stream(encoded + b"~>"))
+    with apply_configuration(ascii85_maximum_output_length=68):
+        assert post_pdf(client, data).status_code == 200
+    with apply_configuration(ascii85_maximum_output_length=67):
+        response = post_pdf(client, data)
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+
+
+def test_preserves_flate_output_limit_under_ascii85(client):
+    stream = ascii85_stream(a85encode(compress(text("Missing evidence"))) + b"~>", flate=True)
+    with apply_configuration(zlib_maximum_output_length=16):
+        response = post_pdf(client, pdf_bytes(text("Readable page"), stream))
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+
+
 @pytest.mark.parametrize("page", [
     flate_stream(b"private corrupt stream"),
     flate_stream(compress(text("Missing evidence"))[:-4]),
@@ -260,6 +327,15 @@ def test_rejects_invalid_pdf_without_disclosing_input(client, caplog, data, deta
     assert response.status_code == 422
     assert response.json() == {"detail": detail}
     assert "private malformed bytes" not in caplog.text
+
+
+def test_rejects_broken_xref_pointer_in_otherwise_readable_pdf(client, caplog):
+    valid = pdf_bytes(text("Example"))
+    body, _ = valid.rsplit(b"startxref\n", 1)
+    response = post_pdf(client, body + b"startxref\n1\n%%EOF\n")
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Unreadable PDF"}
+    assert not any(record.exc_info for record in caplog.records)
 
 
 def malformed_page_content_reference_pdf() -> bytes:

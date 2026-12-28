@@ -10,6 +10,7 @@ from zlib import error as ZlibError
 
 from pypdf import PageObject, PdfReader, get_configuration
 from pypdf.errors import DependencyError, PdfReadError, PyPdfError
+from pypdf.filters import ASCII85Decode
 from pypdf.generic import (
     ArrayObject, ContentStream, Destination, DictionaryObject, EncodedStreamObject,
     NameObject, NullObject, NumberObject, PdfObject, StreamObject,
@@ -34,6 +35,7 @@ FILTER = NameObject("/Filter")
 DECODE_PARMS = NameObject("/DecodeParms")
 FLATE_FILTERS = {"/FlateDecode", "/Fl"}
 HEX_FILTERS = {"/ASCIIHexDecode", "/AHx"}
+ASCII85_FILTERS = {"/ASCII85Decode", "/A85"}
 PDF_WHITESPACE = b"\0\t\n\f\r "
 SURROGATE = re.compile(r"[\ud800-\udfff]")
 HEADING = re.compile(
@@ -109,6 +111,17 @@ def readable_pdf() -> Iterator[None]:
         raise InvalidPdf("Unreadable PDF") from None
 
 
+def decode_ascii85(data: bytes) -> bytes:
+    encoded, eod, tail = data.partition(b"~>")
+    if not eod or tail.strip(PDF_WHITESPACE):
+        raise PdfReadError("Incomplete or invalid ASCII85 stream")
+    encoded = encoded.translate(None, PDF_WHITESPACE)
+    digits_after_last_zero_group = len(encoded) - encoded.rfind(b"z") - 1
+    if digits_after_last_zero_group % 5 == 1 or not re.fullmatch(rb"[!-uz]*", encoded):
+        raise PdfReadError("Invalid ASCII85 digits")
+    return ASCII85Decode.decode(encoded + eod)
+
+
 class StrictPageContentStream(StreamObject):
     def __init__(self, source: EncodedStreamObject) -> None:
         super().__init__()
@@ -142,8 +155,11 @@ class StrictPageContentStream(StreamObject):
             encoded = encoded.translate(None, PDF_WHITESPACE)
             data = unhexlify(encoded + b"0" if len(encoded) % 2 else encoded)
             filters = filters[1:]
-            if not filters:
-                return data
+        elif filters[0] in ASCII85_FILTERS:
+            data = decode_ascii85(data)
+            filters = filters[1:]
+        if not filters:
+            return data
         if len(filters) != 1 or filters[0] not in FLATE_FILTERS:
             raise PdfReadError("Unsupported page content filter chain")
         limit = min(MAX_FLATE_BYTES, config.zlib_maximum_output_length or MAX_FLATE_BYTES)

@@ -3,9 +3,11 @@
 `tests/test_pdf.py` generates its own PDFs. It runs offline, including tests for
 an interior blank page, two columns, bookmarks, encrypted and image-only files,
 malformed input (including a skipped page-tree entry, incorrect subtree count,
-a broken page content reference and corrupt Flate, ASCIIHex and RunLength
-streams after a readable page), invalid multipart dispositions, and the exact
-20,971,520-byte file limit. No patient data or article PDFs are stored here.
+a broken xref pointer, a broken page content reference and corrupt Flate,
+ASCIIHex, ASCII85 and RunLength streams after a readable page), invalid multipart
+dispositions, and the exact 20,971,520-byte file limit. It also checks standalone
+ASCII85 and ReportLab-style ASCII85 followed by Flate, including decode limits.
+No patient data or article PDFs are stored here.
 
 ## Checks with published PDFs
 
@@ -57,10 +59,11 @@ were not changed.
   and tables, equations, ligatures and custom fonts can extract poorly. There
   is no OCR, column reconstruction or guessing of headings from font size.
   Strict parsing can reject damaged PDF files a viewer manages to open. The
-  extractor accepts unfiltered page `/Contents`, complete Flate or ASCIIHex
-  streams, or ASCIIHex followed by Flate. Other filters, orders, nonempty
-  decode parameters and invalid content array entries fail the upload. PDF
-  whitespace after an encoded stream is allowed. Flate output is capped at
-  75,000,000 bytes per stream; this does not cap total memory or CPU across a
-  document. This is not a full PDF validator: embedded resources such as form
-  XObjects and fonts still use pypdf's best-effort extraction.
+  extractor accepts unfiltered page `/Contents`, complete Flate, ASCIIHex or
+  ASCII85 streams, and either ASCII filter followed by Flate. Other filters,
+  orders, nonempty decode parameters and invalid content array entries fail
+  the upload. PDF whitespace after an encoded stream is allowed. ASCII85
+  and Flate each default to a 75,000,000-byte output cap per decoding stage;
+  this does not cap total memory or CPU across a document. This is not a full
+  PDF validator: embedded resources such as form XObjects and fonts still use
+  pypdf's best-effort extraction.
