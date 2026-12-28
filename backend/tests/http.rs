@@ -442,6 +442,55 @@ async fn answer_rejects_abstention_without_an_explicit_answer() {
 }
 
 #[tokio::test]
+async fn answer_rejects_positional_upstream_responses() {
+    let response = answered();
+    for upstream in [
+        json!([true, "insufficient_evidence", null, [], [], []]),
+        json!([
+            false,
+            null,
+            response["answer"],
+            response["key_findings"],
+            response["citations"],
+            response["chunks"]
+        ]),
+    ] {
+        let python = MockServer::start().await;
+        mock_answer(&python, ResponseTemplate::new(200).set_body_json(upstream)).await;
+        let result = ask(
+            answer_without_db(&python.uri()).await,
+            StatusCode::BAD_GATEWAY,
+        )
+        .await;
+        assert_eq!(result, invalid_answer());
+    }
+}
+
+#[tokio::test]
+async fn answer_rejects_positional_records_inside_upstream_objects() {
+    let mut weak = abstained();
+    weak["chunks"] = json!([[TRIAL, 7, "Original weak evidence.", 2, null, 0.08]]);
+    let mut finding = answered();
+    finding["key_findings"][0] = json!(["Daily sleep records", [1, 2]]);
+    let mut citation = answered();
+    citation["citations"][0] = json!([2, PDF, 3]);
+    for (record, upstream) in [
+        ("chunk", weak),
+        ("finding", finding),
+        ("citation", citation),
+    ] {
+        let python = MockServer::start().await;
+        mock_answer(&python, ResponseTemplate::new(200).set_body_json(upstream)).await;
+        let result = ask(
+            answer_without_db(&python.uri()).await,
+            StatusCode::BAD_GATEWAY,
+        )
+        .await;
+        assert_eq!(result, invalid_answer(), "{record}");
+    }
+}
+
+#[tokio::test]
 async fn answer_rejects_invalid_references_and_inconsistent_states_before_mysql() {
     for (pointer, value) in [
         ("/abstained", json!(true)),
@@ -454,6 +503,8 @@ async fn answer_rejects_invalid_references_and_inconsistent_states_before_mysql(
         ("/answer", json!("The study measured sleep.")),
         ("/key_findings/0/citations/0", json!(99)),
         ("/key_findings/0/citations", json!([])),
+        ("/key_findings/0/text", json!("")),
+        ("/key_findings/0/text", json!(" \t\n")),
     ] {
         let mut upstream = answered();
         upstream["reason"] = Value::Null;

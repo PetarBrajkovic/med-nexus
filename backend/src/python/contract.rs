@@ -1,4 +1,9 @@
-use serde::{Deserialize, Serialize};
+use std::{fmt, marker::PhantomData};
+
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
@@ -115,8 +120,11 @@ pub struct AnswerResponse {
     pub reason: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub answer: Option<String>,
+    #[serde(deserialize_with = "deserialize_object_vec")]
     pub key_findings: Vec<KeyFinding>,
+    #[serde(deserialize_with = "deserialize_object_vec")]
     pub citations: Vec<Citation>,
+    #[serde(deserialize_with = "deserialize_object_vec")]
     pub chunks: Vec<SearchChunk>,
 }
 
@@ -131,4 +139,35 @@ pub struct Citation {
     pub marker: u32,
     pub document_id: Uuid,
     pub chunk_index: u32,
+}
+
+pub(super) struct JsonObject<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = JsonObject<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(JsonObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
+fn deserialize_object_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let objects = Vec::<JsonObject<T>>::deserialize(deserializer)?;
+    Ok(objects.into_iter().map(|JsonObject(value)| value).collect())
 }
