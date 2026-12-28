@@ -19,6 +19,10 @@ pub enum AppError {
     MethodNotAllowed,
     #[error("invalid request: {0}")]
     BadRequest(String),
+    #[error("PDF upload exceeded its size limit")]
+    UploadTooLarge,
+    #[error("could not store PDF upload")]
+    UploadFailed,
     #[error("database failure")]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
@@ -48,6 +52,16 @@ impl IntoResponse for AppError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "bad_request",
                 "Invalid request.",
+            ),
+            Self::UploadTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "upload_too_large",
+                "PDF uploads must not exceed 20 MiB.",
+            ),
+            Self::UploadFailed => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "An internal error occurred.",
             ),
             Self::Database(source) => {
                 tracing::error!(?source, "database operation failed");
