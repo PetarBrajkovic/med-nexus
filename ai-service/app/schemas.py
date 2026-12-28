@@ -20,6 +20,8 @@ class HealthResponse(BaseModel):
     status: Literal["ok"]
     qdrant: StrictBool
     ollama: StrictBool
+    ollama_model: NonBlank
+    ollama_model_ready: StrictBool
 
 
 class ResolveByQuery(BaseModel):
@@ -115,3 +117,43 @@ class SearchChunk(BaseModel):
 
 class SearchResponse(BaseModel):
     chunks: list[SearchChunk]
+
+
+class AnswerRequest(BaseModel):
+    question: NonBlank
+    top_k: PositiveUInt32
+    use_retrieval: StrictBool = True
+    decision: StrictBool = False
+
+
+class KeyFinding(BaseModel):
+    text: NonBlank
+    citations: list[PositiveUInt32]
+
+
+class Citation(BaseModel):
+    marker: PositiveUInt32
+    document_id: UUID
+    chunk_index: UInt32
+
+
+class Answered(BaseModel):
+    abstained: Literal[False]
+    answer: NonBlank
+    key_findings: list[KeyFinding]
+    citations: list[Citation]
+    chunks: list[SearchChunk]
+    decision: Literal["yes", "no", "maybe"] | None = None
+
+
+class Abstained(BaseModel):
+    abstained: Literal[True]
+    reason: Literal["insufficient_evidence"]
+    answer: None
+    key_findings: list[KeyFinding] = Field(max_length=0)
+    citations: list[Citation] = Field(max_length=0)
+    chunks: list[SearchChunk]
+    decision: None = None
+
+
+AnswerResponse = Annotated[Answered | Abstained, Field(discriminator="abstained")]

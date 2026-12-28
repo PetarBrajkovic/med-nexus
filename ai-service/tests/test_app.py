@@ -2,10 +2,12 @@ import asyncio
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.__main__ import bind_address
-from app.main import app
+from app.main import app, lifespan
+from app.ollama import MODEL, OllamaUnavailable
 
 
 def test_binding(monkeypatch):
@@ -34,18 +36,23 @@ def test_published_routes():
 
 
 @pytest.mark.parametrize(
-    "qdrant, ollama, expected",
+    "qdrant, version, catalog, expected",
     [
-        (200, 200, (True, True)),
-        ("offline", "offline", (False, False)),
-        (503, 200, (False, True)),
-        (200, "hang", (True, False)),
+        (200, 200, [MODEL], (True, True, True)),
+        (503, 200, [MODEL], (False, True, True)),
+        (200, 200, [], (True, True, False)),
+        (200, 200, ["medgemma2:e4b"], (True, True, False)),
+        (200, 200, "malformed", (True, True, False)),
+        (200, 200, "hang", (True, True, False)),
+        (200, "hang", [MODEL], (True, False, False)),
+        ("offline", "offline", "offline", (False, False, False)),
     ],
 )
-def test_health(monkeypatch, qdrant, ollama, expected):
+def test_health(monkeypatch, qdrant, version, catalog, expected):
     responses = {
         "http://127.0.0.1:6333/healthz": qdrant,
-        "http://127.0.0.1:11434/api/version": ollama,
+        "http://127.0.0.1:11434/api/version": version,
+        "http://127.0.0.1:11434/api/tags": catalog,
     }
 
     async def send(self, request):
@@ -55,7 +62,10 @@ def test_health(monkeypatch, qdrant, ollama, expected):
             raise httpx.ConnectError("refused")
         if result == "hang":
             await asyncio.sleep(2)
-            result = 200
+        if result == "malformed":
+            return httpx.Response(200, json={"models": {"name": MODEL}})
+        if isinstance(result, list):
+            return httpx.Response(200, json={"models": [{"name": tag} for tag in result]})
         return httpx.Response(result)
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
@@ -67,4 +77,24 @@ def test_health(monkeypatch, qdrant, ollama, expected):
         "status": "ok",
         "qdrant": expected[0],
         "ollama": expected[1],
+        "ollama_model": MODEL,
+        "ollama_model_ready": expected[2],
     }
+
+
+def test_ollama_failure_has_service_error_shape(monkeypatch):
+    async def unavailable(self, request):
+        raise httpx.ConnectError("upstream diagnostics must not be forwarded")
+
+    test_app = FastAPI(lifespan=lifespan)
+    test_app.add_exception_handler(OllamaUnavailable, app.exception_handlers[OllamaUnavailable])
+
+    @test_app.get("/test-generation")
+    async def generate():
+        return await test_app.state.ollama.generate("Synthetic prompt")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", unavailable)
+    with TestClient(test_app) as client:
+        response = client.get("/test-generation")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Ollama unreachable"}
