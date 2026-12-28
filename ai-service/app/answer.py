@@ -1,12 +1,14 @@
 import asyncio
 import os
 import re
+from collections.abc import Callable
+from functools import partial
 from math import isfinite
-from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from .answer_tokenizer import get_prompt_tokenizer, prompt_tokens
 from .ollama import INPUT_TOKENS, OllamaClient, OllamaUnavailable
 from .qdrant import ChunkStore
 from .schemas import (
@@ -23,8 +25,6 @@ from .schemas import (
 )
 from .search import search
 
-TEMPLATE_RESERVE = 128
-PROMPT_BYTES = INPUT_TOKENS - TEMPLATE_RESERVE
 MAX_CHUNKS = 7
 INLINE_MARKER = re.compile(r" *\[([1-9][0-9]{0,9})\]")
 
@@ -68,25 +68,21 @@ def question_prompt(body: AnswerRequest) -> str:
     prompt = f"{instructions}\nQuestion: {body.question}\n"
     if body.use_retrieval:
         prompt += "\nNumbered evidence:\n"
-    if len(prompt.encode("utf-8")) > PROMPT_BYTES:
-        raise HTTPException(status_code=422, detail="Question exceeds the answer input budget")
     return prompt
 
 
-def fit_chunks(prompt: str, chunks: list[SearchChunk]) -> tuple[str, list[SearchChunk]]:
-    remaining = PROMPT_BYTES - len(prompt.encode("utf-8"))
-    parts = [prompt]
+def fit_chunks(
+    prompt: str, chunks: list[SearchChunk], count_tokens: Callable[[str], int]
+) -> tuple[str, list[SearchChunk]]:
     supplied = []
     for chunk in chunks:
         if len(supplied) == MAX_CHUNKS:
             break
-        block = f"\n[{len(supplied) + 1}]\n{chunk.text}\n"
-        size = len(block.encode("utf-8"))
-        if size <= remaining:
-            parts.append(block)
+        candidate = f"{prompt}\n[{len(supplied) + 1}]\n{chunk.text}\n"
+        if count_tokens(candidate) <= INPUT_TOKENS:
+            prompt = candidate
             supplied.append(chunk)
-            remaining -= size
-    return "".join(parts), supplied
+    return prompt, supplied
 
 
 def abstention(body: AnswerRequest, chunks: list[SearchChunk]) -> Abstained:
@@ -103,12 +99,16 @@ def abstention(body: AnswerRequest, chunks: list[SearchChunk]) -> Abstained:
     return result
 
 
+def has_letter_or_digit(text: str) -> bool:
+    return any(char.isalpha() or char.isdigit() for char in text)
+
+
 def validate_citations(
     text: str, findings: list[KeyFinding], chunk_count: int
 ) -> tuple[list[KeyFinding], set[int]]:
     markers = {int(marker) for marker in INLINE_MARKER.findall(text)}
     rest = INLINE_MARKER.sub("", text)
-    if "[" in rest or "]" in rest or bool(markers) != bool(chunk_count) or not rest.strip():
+    if "[" in rest or "]" in rest or bool(markers) != bool(chunk_count) or not has_letter_or_digit(rest):
         raise OllamaUnavailable("Ollama returned invalid answer citations")
 
     clean_findings = []
@@ -117,7 +117,7 @@ def validate_citations(
         repeated = {int(marker) for marker in INLINE_MARKER.findall(finding.text)}
         clean = INLINE_MARKER.sub("", finding.text).strip() if repeated else finding.text
         if (
-            "[" in clean or "]" in clean or not clean.strip()
+            "[" in clean or "]" in clean or not has_letter_or_digit(clean)
             or bool(refs) != bool(chunk_count) or not repeated <= refs
         ):
             raise OllamaUnavailable("Ollama returned invalid finding citations")
@@ -132,6 +132,16 @@ async def answer(
     store: ChunkStore, ollama: OllamaClient, body: AnswerRequest, cutoff: float
 ) -> AnswerResponse:
     prompt = question_prompt(body)
+    tokenizer_error = None
+    try:
+        tokenizer = await get_prompt_tokenizer(ollama.client)
+    except OllamaUnavailable as exc:
+        tokenizer_error = exc
+    else:
+        count_tokens = partial(prompt_tokens, tokenizer)
+        if await asyncio.to_thread(count_tokens, prompt) > INPUT_TOKENS:
+            raise HTTPException(status_code=422, detail="Question exceeds the answer input budget")
+
     chunks = []
     supplied = []
     if body.use_retrieval:
@@ -139,7 +149,11 @@ async def answer(
         chunks = (await asyncio.to_thread(search, store, request)).chunks
         if not chunks or chunks[0].score < cutoff:
             return abstention(body, chunks)
-        prompt, supplied = fit_chunks(prompt, chunks)
+    if tokenizer_error is not None:
+        raise tokenizer_error
+
+    if body.use_retrieval:
+        prompt, supplied = await asyncio.to_thread(fit_chunks, prompt, chunks, count_tokens)
         if not supplied or supplied[0].score < cutoff:
             return abstention(body, chunks)
 

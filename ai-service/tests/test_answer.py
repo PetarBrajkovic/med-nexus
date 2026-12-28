@@ -1,14 +1,18 @@
+import asyncio
 import json
+import string
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from qdrant_client.http.exceptions import ResponseHandlingException
 
-from app.answer import PROMPT_BYTES, fit_chunks
+from app.answer import fit_chunks
+from app.answer_tokenizer import build_tokenizer, get_prompt_tokenizer, prompt_tokens
 from app.main import app
-from app.ollama import OllamaUnavailable
+from app.ollama import INPUT_TOKENS, MODEL, OllamaUnavailable
 from app.schemas import SearchChunk, SearchRequest, SearchResponse
 
 QUESTION = {"question": "What did the trial measure?", "top_k": 8}
@@ -25,11 +29,69 @@ def chunk(index=3, text=ORIGINAL, score=0.5):
 
 
 @pytest.fixture
-def service(monkeypatch):
+def metadata():
+    specials = ["<bos>", "<|turn>", "<turn|>"]
+    byte_tokens = [f"<0x{value:02X}>" for value in range(256)]
+    normal = list(string.ascii_letters + string.digits + "[]\n▁") + ["aa"]
+    info = {
+        "model": "gemma4", "add_bos_token": True, "add_space_prefix": False,
+        "tokens": specials + byte_tokens + normal,
+        "token_type": [3] * len(specials) + [6] * len(byte_tokens) + [1] * len(normal),
+        "merges": ["a a"],
+    }
+    return {
+        "renderer": "gemma4-small", "template": "{{ .Prompt }}",
+        "template_source": "renderer_parser",
+        "model_info": {f"tokenizer.ggml.{key}": value for key, value in info.items()},
+    }
+
+
+@pytest.fixture
+def tokenizer(metadata):
+    return build_tokenizer(httpx.Response(200, json=metadata))
+
+
+def test_counts_rendered_model_tokens(tokenizer):
+    assert prompt_tokens(tokenizer, "aa") == 17
+    assert prompt_tokens(tokenizer, "aa   \n\u3000") == 17
+    assert prompt_tokens(tokenizer, "aa\x1c") == 18
+    assert prompt_tokens(tokenizer, "a a") == 19
+    assert prompt_tokens(tokenizer, "𐀀") == 20
+
+
+def test_tokenizer_metadata_is_loaded_once_and_cached(monkeypatch, metadata):
+    monkeypatch.setattr("app.answer_tokenizer._tokenizer", None)
+    show = Mock(side_effect=[httpx.Response(503), httpx.Response(200, json=metadata)])
+
+    async def load():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(show)) as client:
+            with pytest.raises(OllamaUnavailable, match="answer tokenizer unavailable"):
+                await get_prompt_tokenizer(client)
+            first = await get_prompt_tokenizer(client)
+            assert await get_prompt_tokenizer(client) is first
+
+    asyncio.run(load())
+    assert show.call_count == 2
+    request = show.call_args.args[0]
+    assert (request.method, request.url.path) == ("POST", "/api/show")
+    assert json.loads(request.content) == {"model": MODEL, "verbose": True}
+
+
+@pytest.mark.parametrize("change", [
+    {"renderer": "gemma4"}, {"system": "Injected system turn"}, {"model_info": {}},
+])
+def test_unsupported_tokenizer_metadata_fails_closed(metadata, change):
+    with pytest.raises(OllamaUnavailable, match="unsupported answer tokenizer metadata"):
+        build_tokenizer(httpx.Response(200, json={**metadata, **change}))
+
+
+@pytest.fixture
+def service(monkeypatch, tokenizer):
     monkeypatch.setenv("ANSWER_SCORE_CUTOFF", "0.5")
     retrieve = Mock(return_value=SearchResponse(chunks=[chunk()]))
     generate = AsyncMock(return_value=json.dumps(GENERATED))
     monkeypatch.setattr("app.answer.search", retrieve)
+    monkeypatch.setattr("app.answer_tokenizer._tokenizer", tokenizer)
     with TestClient(app) as client:
         monkeypatch.setattr(app.state.ollama, "generate", generate)
         yield client, retrieve, generate
@@ -75,29 +137,34 @@ def test_boundary_calls_hybrid_rerank_and_returns_original_chunk(service, score)
     assert "decision" not in generate.await_args.kwargs["output_format"]["properties"]
 
 
-def test_budget_counts_utf8_and_packs_whole_chunks_in_rank_order():
+def test_budget_counts_rendered_tokens_and_packs_whole_chunks_in_rank_order(tokenizer):
+    def count(prompt):
+        return prompt_tokens(tokenizer, prompt)
+
     prefix = "Instructions and question\n"
-    room = PROMPT_BYTES - len(prefix.encode())
-    exact_text = "é" * ((room - 6) // 2) + "x" * ((room - 6) % 2)
-    oversized = chunk(index=0, text=exact_text + "é")
+    overhead = count(f"{prefix}\n[1]\n") + 1
+    exact_text = "x" * (INPUT_TOKENS - overhead)
+    oversized = chunk(index=0, text=exact_text + "x")
     exact = chunk(index=1, text=exact_text)
-    prompt, supplied = fit_chunks(prefix, [oversized, exact, chunk(index=2)])
-    assert len(prompt.encode()) == PROMPT_BYTES
+    prompt, supplied = fit_chunks(prefix, [oversized, exact, chunk(index=2)], count)
+    assert count(prompt) == INPUT_TOKENS
     assert prompt == f"{prefix}\n[1]\n{exact_text}\n"
     assert supplied == [exact]
 
 
-def test_prompt_caps_at_seven_even_when_more_fit():
-    chunks = [chunk(index=i) for i in range(8)]
-    prompt, supplied = fit_chunks("Question\n", chunks)
+def test_prompt_caps_at_seven_even_when_more_fit(tokenizer):
+    chunks = [chunk(index=i, text="aa " * 110 + "aa" * 100) for i in range(8)]
+    prompt, supplied = fit_chunks("Question\n", chunks, lambda text: prompt_tokens(tokenizer, text))
     assert supplied == chunks[:7]
+    assert len(prompt.encode()) > INPUT_TOKENS
     assert "[7]" in prompt
     assert "[8]" not in prompt
+    assert prompt_tokens(tokenizer, f"{prompt}\n[8]\n{chunks[7].text}\n") <= INPUT_TOKENS
 
 
 def test_oversized_question_is_rejected_before_search(service):
     client, retrieve, generate = service
-    response = post(client, question="é" * PROMPT_BYTES)
+    response = post(client, question="é" * INPUT_TOKENS)
     assert response.status_code == 422
     retrieve.assert_not_called()
     generate.assert_not_awaited()
@@ -105,7 +172,7 @@ def test_oversized_question_is_rejected_before_search(service):
 
 def test_does_not_generate_if_only_weak_chunks_fit(service):
     client, retrieve, generate = service
-    chunks = [chunk(text="x" * PROMPT_BYTES), chunk(index=4, score=0.4999)]
+    chunks = [chunk(text="x" * INPUT_TOKENS), chunk(index=4, score=0.4999)]
     retrieve.return_value = SearchResponse(chunks=chunks)
     response = post(client)
     assert response.status_code == 200
@@ -116,7 +183,7 @@ def test_does_not_generate_if_only_weak_chunks_fit(service):
 
 def test_citations_resolve_by_supplied_identity_not_retrieval_position(service):
     client, retrieve, generate = service
-    chunks = [chunk(text="x" * PROMPT_BYTES), chunk(index=8), chunk(index=1)]
+    chunks = [chunk(text="x" * INPUT_TOKENS), chunk(index=8), chunk(index=1)]
     retrieve.return_value = SearchResponse(chunks=chunks)
     generate.return_value = json.dumps({
         "answer": "Sleep time was recorded [2].",
@@ -135,11 +202,14 @@ def test_citations_resolve_by_supplied_identity_not_retrieval_position(service):
     "{invalid",
     json.dumps({**GENERATED, "chunks": [{"text": "Forged quotation"}]}),
     json.dumps({**GENERATED, "answer": "No markers."}),
+    json.dumps({**GENERATED, "answer": "[1]."}),
     json.dumps({**GENERATED, "answer": "Good citation [1] and bad [2]."}),
     json.dumps({**GENERATED, "answer": "Invalid marker [0] or [01]."}),
     json.dumps({**GENERATED, "answer": "Good [1] and malformed [1, 2]."}),
     json.dumps({**GENERATED, "answer": None}),
     json.dumps({**GENERATED, "key_findings": [{"text": "Finding", "citations": []}]}),
+    json.dumps({**GENERATED, "key_findings": [{"text": "...?!", "citations": [1]}]}),
+    json.dumps({**GENERATED, "key_findings": [{"text": "[1]—", "citations": [1]}]}),
     json.dumps({**GENERATED, "key_findings": [{"text": "Finding", "citations": [2]}]}),
     json.dumps({**GENERATED, "key_findings": [{"text": "Finding", "citations": ["1"]}]}),
     json.dumps({**GENERATED, "key_findings": [{"text": "Finding [2]", "citations": [1]}]}),
@@ -151,6 +221,21 @@ def test_malformed_model_output_is_service_failure_without_retry(service, output
     assert response.status_code == 503
     assert set(response.json()) == {"detail"}
     generate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("score", [0.49, 0.5])
+def test_tokenizer_outage_blocks_generation_but_not_weak_abstention(service, monkeypatch, score):
+    client, retrieve, generate = service
+    retrieve.return_value = SearchResponse(chunks=[chunk(score=score)])
+    monkeypatch.setattr("app.answer.get_prompt_tokenizer", AsyncMock(side_effect=OllamaUnavailable("offline")))
+    response = post(client)
+    if score < 0.5:
+        assert response.status_code == 200
+        assert response.json()["abstained"] is True
+    else:
+        assert response.status_code == 503
+        assert response.json() == {"detail": "offline"}
+    generate.assert_not_awaited()
 
 
 def test_ollama_error_is_not_abstention(service):
