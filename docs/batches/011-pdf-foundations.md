@@ -20,7 +20,10 @@ numbering and align missing-MIME suffix handling. Rust caps trees at 64 levels
 and 10,000 nodes. Python rejects unsupported page-content filters rather than
 silently losing evidence (see fixture notes). Workers separately verified all
 three listed PLOS articles through Rust storage and live Python extraction.
-All suites and the live extraction check below were repeated on the combined fixes.
+Sixth review: `f9a61c3` adds bounded ASCII85 and ASCII85-to-Flate support.
+The worker saw five indexing/search failures in a separate Qdrant run; the
+full integration Python suite with fresh Qdrant and live extraction passed on
+the final Python change. Rust and Solid were unchanged since the combined run.
 
 ## Read in ingest order
 
@@ -46,7 +49,7 @@ All suites and the live extraction check below were repeated on the combined fix
 From the respective service directories, follow their READMEs for setup.
 
 - Python 3.14 venv, requirements, `pip check`, `python -m pytest -q` with
-  `QDRANT_TEST_URL` on disposable Qdrant: 183 passed. Live Uvicorn multipart
+  `QDRANT_TEST_URL` on disposable Qdrant: 197 passed. Live Uvicorn multipart
   test: 200 with blank page 2 and Methods on page 3; 422 for malformed,
   blank and encrypted inputs. Try `/pdf/extract` at `/docs` with a public PDF.
 - Rust with SQLX_OFFLINE=true and SQLx disposable MySQL grants: `cargo fmt --check`,
