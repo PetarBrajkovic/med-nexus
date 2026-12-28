@@ -138,11 +138,17 @@ filename: a nonempty PDF of at most **20,971,520 bytes** (20 MiB), with
 `Content-Type: application/pdf` on the part. If the part has no
 MIME header, a case-insensitive `.pdf` filename extension is required. The
 multipart parser's read budget allows a further 16 KiB for framing. Rust
-checks the PDF header and end marker, and screens the `startxref` target for
-a classic xref table or xref stream without resolving references, extracting
-text or decompressing content. Python extraction remains authoritative
-for readability and text availability. No patient data, OCR or user-private
-library: uploaded PDFs go into the shared knowledge base.
+checks the PDF header and end marker, then uses Lamina PDF's structural reader
+in strict mode (no xref repair) on a blocking thread before writing anything.
+It checks the classic xref table or xref stream, the trailer, and the catalog
+and its `/Pages` root. The reader caps nesting at 64 and xref sections at 32;
+structural stream decoding is limited to 8 MiB per stream and 16 MiB per
+reader call. Upload validation does not walk the page tree, decode page content
+streams, or attempt text extraction. Files that need repair, exceed the
+structural limits, or require a password can be rejected before queuing.
+Python extraction remains authoritative for readability and text availability.
+No patient data, OCR or user-private library: uploaded PDFs go into the shared
+knowledge base.
 
 `202 Accepted` (after storage and MySQL commit):
 
@@ -159,9 +165,9 @@ as HTML, use it as a path or include it in diagnostic logs.
 ### Proposed F7 contract (#77/#78)
 
 Poll `GET /api/imports/42`, using the existing job response plus `document_id`,
-`document_status` and `error` for PDF jobs only. A single PDF has `total: 1`,
-`skipped: 0`. Keep polling while `queued` or `running`; stop on `completed`
-or `interrupted`. `finished_at` is `null` until terminal; `started_at` is the
+`document_status`, `retryable` and `error` for PDF jobs only. A single PDF has
+`total: 1`, `skipped: 0`. Keep polling while `queued` or `running`; stop on
+`completed` or `interrupted`. `finished_at` is `null` until terminal; `started_at` is the
 registration timestamp until the worker claims the job. Successful completion
 means the summaries are saved; check `failed` even on `completed`.
 
@@ -173,7 +179,7 @@ Example terminal extraction failure (`200 OK`):
   "indexed":0,"failed":1,"skipped":0,
   "started_at":"2026-07-01T12:00:00Z","finished_at":"2026-07-01T12:00:02Z",
   "document_id":"95f1a3bf-8f20-47ff-9ad7-9568e25b6dc3",
-  "document_status":"failed",
+  "document_status":"failed","retryable":false,
   "error":{"code":"pdf_unreadable","message":"Upload a readable PDF with selectable text. OCR is not supported."}
 }
 ```
@@ -182,8 +188,14 @@ Example terminal extraction failure (`200 OK`):
 no failure is reported. Use Rust-defined safe errors, not upstream error
 bodies, local paths or database errors. A missing job returns `404`.
 
-`POST /api/imports/42/retry` needs no body. For an interrupted job or a retryable
-failure, requeue the **same** job/document with the saved file and return `202`
+Show Retry only when `retryable` is `true`. Rust sets it for an interrupted job
+or a transient terminal failure (e.g. the AI service was unavailable) with a
+saved input file. It is `false` for queued, running or successful jobs and
+permanent failures (e.g. unreadable PDF, no extractable text or missing saved
+file). The browser does not infer retryability from the error message or code.
+
+`POST /api/imports/42/retry` needs no body. Recheck eligibility on the server;
+if eligible, requeue the **same** job/document with the saved file and return `202`
 with the upload response shape above. Begin polling again. Return `409`
 (`job_running`) if queued/running, `409` (`job_not_retryable`) if the job
 succeeded or the user must upload a replacement (e.g. unreadable or missing
@@ -230,3 +242,27 @@ For a local demo before #77, run `SQLX_OFFLINE=true cargo test --test pdf_upload
 from `backend/` with the disposable SQLx test configuration. It exercises the
 multipart route, files, registered rows and summary round-trip without exposing
 an upload endpoint in the running application.
+
+### Reproduce the shared escaped-name fixture
+
+From the worktree root in Git Bash, using the disposable SQLx test configuration
+and an isolated `.venv` with the batch's pinned `pypdf==7.4.2`:
+
+```bash
+fixture=$(mktemp -d)/escaped.pdf
+fixture_windows=$(cygpath -aw "$fixture")
+(cd backend && MEDNEXUS_PDF_FIXTURE_OUT="$fixture_windows" SQLX_OFFLINE=true \
+  cargo test --test pdf_upload accepts_xref_stream_with_escaped_names)
+.venv/Scripts/python - "$fixture_windows" <<'PY'
+import sys
+from pypdf import PdfReader
+
+pdf = PdfReader(sys.argv[1], strict=True)
+assert [page.extract_text().strip() for page in pdf.pages] == ["Example"]
+PY
+```
+
+The Rust test constructs the PDF, posts it to the unmounted upload subrouter,
+and compares the stored bytes with the exported fixture. The PDF uses escaped
+names in the xref stream dictionary (`/Ty#70e/X#52ef`) and contains one synthetic
+page. No Python server or live application database is needed.

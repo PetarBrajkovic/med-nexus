@@ -1,6 +1,7 @@
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use axum::{
@@ -9,6 +10,8 @@ use axum::{
     http::{StatusCode, header},
     routing::post,
 };
+use laminapdf_cos::{ByteSource, Document, Limits, OpenOptions};
+use laminapdf_syntax::{IndirectHead, Parser, Token};
 use serde::Serialize;
 use sqlx::MySqlPool;
 use uuid::Uuid;
@@ -95,11 +98,17 @@ async fn upload(
         .await
         .map_err(multipart_error)?
         .is_some()
-        || !looks_like_pdf(&bytes)
     {
         return Err(invalid_upload());
     }
 
+    let bytes = tokio::task::spawn_blocking(move || {
+        let bytes = Arc::new(bytes);
+        check_pdf_structure(Arc::clone(&bytes)).map(|()| bytes)
+    })
+    .await
+    .map_err(|_| AppError::UploadFailed)?
+    .ok_or_else(invalid_upload)?;
     let accepted = tokio::spawn(store(state, original_filename, bytes))
         .await
         .map_err(|_| AppError::UploadFailed)??;
@@ -118,194 +127,70 @@ fn multipart_error(error: MultipartError) -> AppError {
     }
 }
 
-fn looks_like_pdf(bytes: &[u8]) -> bool {
+fn check_pdf_structure(bytes: Arc<Vec<u8>>) -> Option<()> {
+    let limits = Limits::new()
+        .with_max_nesting_depth(64)
+        .with_max_xref_sections(32)
+        .with_max_stream_decoded(8 * 1024 * 1024)
+        .with_max_decoded_total(16 * 1024 * 1024);
+    let xref = final_xref(&bytes)?;
+    if !xref.starts_with(b"xref") {
+        let mut parser = Parser::new(xref, 0).with_limits(&limits);
+        let IndirectHead::Stream(stream) = parser.indirect_head(&mut |_| None).ok()? else {
+            return None;
+        };
+        if stream.dict.get_name("Type") != Some(b"XRef") {
+            return None;
+        }
+        let end = stream.declared_end()?;
+        let lexer = parser.lexer();
+        lexer.set_pos(end);
+        if !matches!(lexer.next_token(), Ok(Token::Keyword(b"endstream")))
+            || !matches!(lexer.next_token(), Ok(Token::Keyword(b"endobj")))
+            || !matches!(lexer.next_token(), Ok(Token::Eof))
+        {
+            return None;
+        }
+    }
+
+    let options = OpenOptions::new().with_limits(limits).with_strict(true);
+    let source: Arc<dyn ByteSource> = bytes;
+    let pdf = Document::open(source, options).ok()?;
+    let trailer = pdf.trailer();
+    trailer.get_int("Size").filter(|&size| size > 0)?;
+    trailer.get("Root")?.as_ref()?;
+    let catalog = pdf.catalog().ok()?;
+    if catalog.get_name("Type") != Some(b"Catalog") {
+        return None;
+    }
+    let pages = pdf.resolve(catalog.get("Pages")?.as_ref()?).ok()?;
+    (pages.as_dict()?.get_name("Type") == Some(b"Pages")).then_some(())
+}
+
+fn final_xref(bytes: &[u8]) -> Option<&[u8]> {
     if !matches!(
         bytes.strip_prefix(b"%PDF-"),
         Some([b'1', b'.', b'0'..=b'7', b'\r' | b'\n', ..] | [b'2', b'.', b'0', b'\r' | b'\n', ..])
     ) {
-        return false;
+        return None;
     }
     let tail = &bytes[bytes.len().saturating_sub(1024)..];
-    let Some(trailer) = tail.trim_ascii_end().strip_suffix(b"%%EOF") else {
-        return false;
-    };
-    let Some(start) = trailer
+    let trailer = tail.trim_ascii_end().strip_suffix(b"%%EOF")?;
+    let start = trailer
         .windows(b"startxref".len())
-        .rposition(|part| part == b"startxref")
-    else {
-        return false;
-    };
-    let offset = &trailer[start + b"startxref".len()..];
-    let Some(offset) = std::str::from_utf8(offset.trim_ascii())
-        .ok()
-        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse::<usize>().ok())
-    else {
-        return false;
-    };
-    let start = bytes.len() - tail.len() + start;
-    let Some(xref) = bytes.get(offset..start) else {
-        return false;
-    };
-    match xref.first() {
-        Some(b'x') => {
-            let mut target = xref;
-            pdf_token(&mut target) == Some(b"xref") && has_xref_table(target)
-        }
-        Some(b'0'..=b'9') => has_xref_stream(xref),
-        _ => false,
+        .rposition(|part| part == b"startxref")?;
+    let offset = trailer[start + b"startxref".len()..].trim_ascii();
+    if !offset.iter().all(u8::is_ascii_digit) {
+        return None;
     }
-}
-
-fn has_xref_table(mut target: &[u8]) -> bool {
-    let mut has_entries = false;
-    while let Some(first) = pdf_token(&mut target) {
-        if first == b"trailer" {
-            return has_entries && pdf_token(&mut target) == Some(b"<<");
-        }
-        if !decimal(first) {
-            return false;
-        }
-        let Some(count) = pdf_token(&mut target)
-            .filter(|token| decimal(token))
-            .and_then(|token| std::str::from_utf8(token).ok()?.parse::<usize>().ok())
-        else {
-            return false;
-        };
-        for _ in 0..count {
-            if !pdf_token(&mut target).is_some_and(|token| token.len() == 10 && decimal(token))
-                || !pdf_token(&mut target).is_some_and(|token| token.len() == 5 && decimal(token))
-                || !matches!(pdf_token(&mut target), Some(b"n" | b"f"))
-            {
-                return false;
-            }
-        }
-        has_entries |= count > 0;
-    }
-    false
-}
-
-fn has_xref_stream(mut target: &[u8]) -> bool {
-    if !pdf_token(&mut target).is_some_and(decimal)
-        || !pdf_token(&mut target).is_some_and(decimal)
-        || pdf_token(&mut target) != Some(b"obj")
-        || pdf_token(&mut target) != Some(b"<<")
-    {
-        return false;
-    }
-    let (mut xref_type, mut size, mut widths) = (false, false, false);
-    let mut depth = 1;
-    loop {
-        let Some(token) = pdf_token(&mut target) else {
-            return false;
-        };
-        if depth == 1 {
-            let mut value = target;
-            match token {
-                b"/Type" => xref_type |= pdf_token(&mut value) == Some(b"/XRef"),
-                b"/Size" => {
-                    size |= pdf_token(&mut value).is_some_and(|token| {
-                        decimal(token) && token.iter().any(|&digit| digit != b'0')
-                    });
-                }
-                b"/W" => {
-                    widths |= pdf_token(&mut value) == Some(b"[")
-                        && (0..3).all(|_| pdf_token(&mut value).is_some_and(decimal))
-                        && pdf_token(&mut value) == Some(b"]");
-                }
-                b">>" => break,
-                _ => (),
-            }
-        }
-        match token {
-            b"<<" | b"[" => depth += 1,
-            b">>" | b"]" => depth -= 1,
-            _ => (),
-        }
-        if depth == 0 {
-            return false;
-        }
-    }
-    if !xref_type || !size || !widths || pdf_token(&mut target) != Some(b"stream") {
-        return false;
-    }
-    let Some(data) = target
-        .strip_prefix(b"\r\n")
-        .or_else(|| target.strip_prefix(b"\n"))
-    else {
-        return false;
-    };
-    data.windows(b"endstream".len())
-        .enumerate()
-        .skip(1)
-        .any(|(i, word)| {
-            let mut after_stream = &data[i + word.len()..];
-            word == b"endstream"
-                && after_stream
-                    .first()
-                    .is_some_and(|&b| pdf_space(b) || b == b'%')
-                && pdf_token(&mut after_stream) == Some(b"endobj")
-        })
-}
-
-fn decimal(token: &[u8]) -> bool {
-    !token.is_empty() && token.iter().all(u8::is_ascii_digit)
-}
-
-fn pdf_space(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || byte == 0
-}
-
-fn pdf_token<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let mut bytes = *input;
-    loop {
-        bytes = &bytes[bytes.iter().position(|&b| !pdf_space(b))?..];
-        if bytes[0] != b'%' {
-            break;
-        }
-        bytes = &bytes[bytes.iter().position(|b| matches!(b, b'\r' | b'\n'))?..];
-    }
-    let length = match bytes {
-        [b'<', b'<', ..] | [b'>', b'>', ..] => 2,
-        [b'<', rest @ ..] => 2 + rest.iter().position(|&b| b == b'>')?,
-        [b'(', rest @ ..] => {
-            let mut iter = rest.iter().enumerate();
-            let mut depth = 1;
-            loop {
-                let (i, byte) = iter.next()?;
-                match byte {
-                    b'\\' => {
-                        iter.next()?;
-                    }
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break i + 2;
-                        }
-                    }
-                    _ => (),
-                }
-            }
-        }
-        [b'>' | b')' | b'[' | b']' | b'{' | b'}', ..] => 1,
-        [_, rest @ ..] => {
-            1 + rest
-                .iter()
-                .position(|&b| pdf_space(b) || b"()<>[]{}/%".contains(&b))
-                .unwrap_or(rest.len())
-        }
-        [] => return None,
-    };
-    let (token, rest) = bytes.split_at(length);
-    *input = rest;
-    Some(token)
+    let offset = std::str::from_utf8(offset).ok()?.parse::<usize>().ok()?;
+    bytes.get(offset..bytes.len() - tail.len() + start)
 }
 
 async fn store(
     state: UploadState,
     original_filename: Option<String>,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
 ) -> Result<Accepted, AppError> {
     let document_id = Uuid::new_v4();
     let path = state.directory.join(format!("{document_id}.pdf"));
