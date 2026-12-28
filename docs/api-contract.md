@@ -95,10 +95,29 @@ failed documents. This is safe because `/index` is idempotent.
 
 ### `GET /health`
 
-Liveness, plus whether Qdrant and Ollama are reachable.
+Liveness: HTTP `200` with `status: "ok"` even when dependency checks fail.
+The three probes run concurrently with a one-second budget each, without
+proxies or redirects:
+
+- `qdrant`: Qdrant's `/healthz` returned HTTP `2xx`; this does not check the collection.
+- `ollama`: Ollama's `/api/version` returned HTTP `2xx`.
+- `ollama_model`: the selected tag, `medgemma2:e4b-q4_K_M`, even when unavailable.
+- `ollama_model_ready`: `true` only if `ollama` is `true` and Ollama's
+  `/api/tags` returns HTTP `2xx` with a valid `models` list containing an entry
+  whose `name` is the exact selected tag. A non-`2xx` response, transport error,
+  timeout, malformed catalog or missing tag makes readiness `false`.
+  This checks installation, not whether the model is loaded or can generate.
+
+Model readiness is independent of Qdrant and does not gate `/search`.
 
 ```json
-{ "status": "ok", "qdrant": true, "ollama": true }
+{
+  "status": "ok",
+  "qdrant": true,
+  "ollama": true,
+  "ollama_model": "medgemma2:e4b-q4_K_M",
+  "ollama_model_ready": true
+}
 ```
 
 ### `POST /pubmed/resolve`
@@ -247,25 +266,50 @@ the evaluation. `decision: true` (evaluation-only, default `false`) adds one
 instruction to the same prompt and returns a PubMedQA-style `"decision": "yes" | "no" | "maybe"`
 field (`null` when abstained).
 
+In an answer with retrieval, each key finding must cite at least one marker.
+Inline markers and finding citations resolve through `citations`; each citation
+identifies a chunk by `(document_id, chunk_index)`, not by array position. The
+no-RAG baseline has no evidence chunks or citations; its findings may be uncited.
+
 ```json
-{ "question": "Does metformin reduce macrosomia in gestational diabetes?", "top_k": 8, "use_retrieval": true }
+{ "question": "What did the trial measure?", "top_k": 8, "use_retrieval": true }
 ```
-Answer:
+Answer (synthetic example):
 ```json
 {
   "abstained": false,
-  "answer": "Evidence suggests metformin is associated with less macrosomia than insulin [1][2] ...",
+  "answer": "The trial measured sleep duration [1] and time to fall asleep [2].",
   "key_findings": [
-    { "text": "Lower rate of macrosomia vs insulin.", "citations": [1] }
+    { "text": "Sleep duration was recorded daily.", "citations": [1] },
+    { "text": "Time to fall asleep was recorded nightly.", "citations": [2] }
   ],
   "citations": [
-    { "marker": 1, "document_id": "6f1c2a9e-...", "chunk_index": 1 },
-    { "marker": 2, "document_id": "0b7e...",      "chunk_index": 0 }
+    { "marker": 1, "document_id": "6f1c2a9e-4702-4a8f-a650-a61b84d36d5b", "chunk_index": 3 },
+    { "marker": 2, "document_id": "6f1c2a9e-4702-4a8f-a650-a61b84d36d5b", "chunk_index": 7 }
   ],
-  "chunks": [ { "document_id": "6f1c2a9e-...", "chunk_index": 1, "text": "...", "page": null, "section": "Abstract", "score": 0.87 } ]
+  "chunks": [
+    {
+      "document_id": "6f1c2a9e-4702-4a8f-a650-a61b84d36d5b",
+      "chunk_index": 7,
+      "text": "Participants recorded how long it took them to fall asleep each night.",
+      "page": 4,
+      "section": "Methods",
+      "score": 0.87
+    },
+    {
+      "document_id": "6f1c2a9e-4702-4a8f-a650-a61b84d36d5b",
+      "chunk_index": 3,
+      "text": "Participants recorded their total sleep duration each day.",
+      "page": 2,
+      "section": "Methods",
+      "score": 0.83
+    }
+  ]
 }
 ```
-Abstention (best score below the threshold, so no LLM call is made):
+Abstention (no chunks or best score below the threshold, so no LLM call is
+made). Weak original chunks may be returned for transparency, as in this
+example. A service failure is a non-`2xx` error, not an abstention.
 ```json
 {
   "abstained": true,
@@ -273,7 +317,16 @@ Abstention (best score below the threshold, so no LLM call is made):
   "answer": null,
   "key_findings": [],
   "citations": [],
-  "chunks": [ "...the low-scoring chunks, for transparency..." ]
+  "chunks": [
+    {
+      "document_id": "0b7e1c42-91d3-4f58-8a29-0d6ef379c4b5",
+      "chunk_index": 0,
+      "text": "The trial enrolled 60 participants.",
+      "page": null,
+      "section": "Abstract",
+      "score": -2.4
+    }
+  ]
 }
 ```
 
