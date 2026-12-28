@@ -48,6 +48,14 @@ async fn upload(
         .await
         .map_err(multipart_error)?
         .ok_or_else(invalid_upload)?;
+    let mut dispositions = field.headers().get_all(header::CONTENT_DISPOSITION).iter();
+    let form_data = dispositions
+        .next()
+        .and_then(|value| value.as_bytes().split(|&b| b == b';').next())
+        .is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"form-data"));
+    if !form_data || dispositions.next().is_some() {
+        return Err(invalid_upload());
+    }
     let name = field
         .file_name()
         .map(|name| name.rsplit(['/', '\\']).next().unwrap_or(name));
@@ -139,22 +147,159 @@ fn looks_like_pdf(bytes: &[u8]) -> bool {
     let Some(xref) = bytes.get(offset..start) else {
         return false;
     };
-    if xref
-        .strip_prefix(b"xref")
-        .is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_whitespace))
-    {
-        return true;
+    match xref.first() {
+        Some(b'x') => {
+            let mut target = xref;
+            pdf_token(&mut target) == Some(b"xref") && has_xref_table(target)
+        }
+        Some(b'0'..=b'9') => has_xref_stream(xref),
+        _ => false,
     }
-    let mut tokens = xref[..xref.len().min(128)]
-        .split(|b| b.is_ascii_whitespace() || *b == b'<')
-        .filter(|token| !token.is_empty());
-    tokens
-        .next()
-        .is_some_and(|token| token.iter().all(u8::is_ascii_digit))
-        && tokens
-            .next()
-            .is_some_and(|token| token.iter().all(u8::is_ascii_digit))
-        && tokens.next() == Some(b"obj")
+}
+
+fn has_xref_table(mut target: &[u8]) -> bool {
+    let mut has_entries = false;
+    while let Some(first) = pdf_token(&mut target) {
+        if first == b"trailer" {
+            return has_entries && pdf_token(&mut target) == Some(b"<<");
+        }
+        if !decimal(first) {
+            return false;
+        }
+        let Some(count) = pdf_token(&mut target)
+            .filter(|token| decimal(token))
+            .and_then(|token| std::str::from_utf8(token).ok()?.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        for _ in 0..count {
+            if !pdf_token(&mut target).is_some_and(|token| token.len() == 10 && decimal(token))
+                || !pdf_token(&mut target).is_some_and(|token| token.len() == 5 && decimal(token))
+                || !matches!(pdf_token(&mut target), Some(b"n" | b"f"))
+            {
+                return false;
+            }
+        }
+        has_entries |= count > 0;
+    }
+    false
+}
+
+fn has_xref_stream(mut target: &[u8]) -> bool {
+    if !pdf_token(&mut target).is_some_and(decimal)
+        || !pdf_token(&mut target).is_some_and(decimal)
+        || pdf_token(&mut target) != Some(b"obj")
+        || pdf_token(&mut target) != Some(b"<<")
+    {
+        return false;
+    }
+    let (mut xref_type, mut size, mut widths) = (false, false, false);
+    let mut depth = 1;
+    loop {
+        let Some(token) = pdf_token(&mut target) else {
+            return false;
+        };
+        if depth == 1 {
+            let mut value = target;
+            match token {
+                b"/Type" => xref_type |= pdf_token(&mut value) == Some(b"/XRef"),
+                b"/Size" => {
+                    size |= pdf_token(&mut value).is_some_and(|token| {
+                        decimal(token) && token.iter().any(|&digit| digit != b'0')
+                    });
+                }
+                b"/W" => {
+                    widths |= pdf_token(&mut value) == Some(b"[")
+                        && (0..3).all(|_| pdf_token(&mut value).is_some_and(decimal))
+                        && pdf_token(&mut value) == Some(b"]");
+                }
+                b">>" => break,
+                _ => (),
+            }
+        }
+        match token {
+            b"<<" | b"[" => depth += 1,
+            b">>" | b"]" => depth -= 1,
+            _ => (),
+        }
+        if depth == 0 {
+            return false;
+        }
+    }
+    if !xref_type || !size || !widths || pdf_token(&mut target) != Some(b"stream") {
+        return false;
+    }
+    let Some(data) = target
+        .strip_prefix(b"\r\n")
+        .or_else(|| target.strip_prefix(b"\n"))
+    else {
+        return false;
+    };
+    data.windows(b"endstream".len())
+        .enumerate()
+        .skip(1)
+        .any(|(i, word)| {
+            let mut after_stream = &data[i + word.len()..];
+            word == b"endstream"
+                && after_stream
+                    .first()
+                    .is_some_and(|&b| pdf_space(b) || b == b'%')
+                && pdf_token(&mut after_stream) == Some(b"endobj")
+        })
+}
+
+fn decimal(token: &[u8]) -> bool {
+    !token.is_empty() && token.iter().all(u8::is_ascii_digit)
+}
+
+fn pdf_space(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == 0
+}
+
+fn pdf_token<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let mut bytes = *input;
+    loop {
+        bytes = &bytes[bytes.iter().position(|&b| !pdf_space(b))?..];
+        if bytes[0] != b'%' {
+            break;
+        }
+        bytes = &bytes[bytes.iter().position(|b| matches!(b, b'\r' | b'\n'))?..];
+    }
+    let length = match bytes {
+        [b'<', b'<', ..] | [b'>', b'>', ..] => 2,
+        [b'<', rest @ ..] => 2 + rest.iter().position(|&b| b == b'>')?,
+        [b'(', rest @ ..] => {
+            let mut iter = rest.iter().enumerate();
+            let mut depth = 1;
+            loop {
+                let (i, byte) = iter.next()?;
+                match byte {
+                    b'\\' => {
+                        iter.next()?;
+                    }
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break i + 2;
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        [b'>' | b')' | b'[' | b']' | b'{' | b'}', ..] => 1,
+        [_, rest @ ..] => {
+            1 + rest
+                .iter()
+                .position(|&b| pdf_space(b) || b"()<>[]{}/%".contains(&b))
+                .unwrap_or(rest.len())
+        }
+        [] => return None,
+    };
+    let (token, rest) = bytes.split_at(length);
+    *input = rest;
+    Some(token)
 }
 
 async fn store(

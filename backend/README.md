@@ -133,12 +133,14 @@ without looking up related articles again. If expansion fails, the job is
 ## Browser PDF upload (#74; not mounted until #77)
 
 The upload subrouter implements `POST /api/documents/pdf`. Submit exactly one
-multipart field named `file`: a nonempty PDF of at most **20,971,520 bytes**
-(20 MiB), with `Content-Type: application/pdf` on the part. If the part has no
+multipart field named `file` with `Content-Disposition: form-data` and a
+filename: a nonempty PDF of at most **20,971,520 bytes** (20 MiB), with
+`Content-Type: application/pdf` on the part. If the part has no
 MIME header, a case-insensitive `.pdf` filename extension is required. The
 multipart parser's read budget allows a further 16 KiB for framing. Rust
-checks the PDF header, end marker and cross-reference pointer without
-extracting or decompressing content. Python extraction remains authoritative
+checks the PDF header and end marker, and screens the `startxref` target for
+a classic xref table or xref stream without resolving references, extracting
+text or decompressing content. Python extraction remains authoritative
 for readability and text availability. No patient data, OCR or user-private
 library: uploaded PDFs go into the shared knowledge base.
 
@@ -212,8 +214,9 @@ is available. Label these as generated summaries, not original evidence.
 - The file and MySQL are not one transaction. Failures before publishing leave
   no committed rows or final file. A crash or ambiguous commit after publishing
   can leave an unreferenced file. Keep the file if the commit outcome is unknown;
-  reconcile UUID files against committed rows before deleting them. A retry after
-  a lost HTTP response can create a separate upload.
+  reconcile UUID files against committed rows before deleting them. Recovery
+  must also handle committed rows whose file is missing after a host crash.
+  A retry after a lost HTTP response can create a separate upload.
 - Send the saved bytes to Python `POST /pdf/extract` as multipart `file`.
   For example: `{"page_count":2,"pages":[{"page":1,"text":"Example"},{"page":2,"text":""}],"sections":[]}`.
   Preserve 1-based page numbers and blank pages. An unreadable PDF can return

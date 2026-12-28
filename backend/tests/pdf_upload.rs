@@ -21,8 +21,8 @@ use uuid::Uuid;
 const LIMIT: usize = 20_971_520;
 const BOUNDARY: &str = "test-boundary";
 
-fn sample_pdf(target_len: Option<usize>) -> Vec<u8> {
-    let mut pdf = b"%PDF-1.4\n".to_vec();
+fn sample_pdf_objects(version: &str) -> (Vec<u8>, Vec<usize>) {
+    let mut pdf = format!("%PDF-{version}\n").into_bytes();
     let mut offsets = Vec::new();
     for (index, content) in [
         "<< /Type /Catalog /Pages 2 0 R >>",
@@ -34,6 +34,11 @@ fn sample_pdf(target_len: Option<usize>) -> Vec<u8> {
         offsets.push(pdf.len());
         write!(pdf, "{} 0 obj\n{content}\nendobj\n", index + 1).unwrap();
     }
+    (pdf, offsets)
+}
+
+fn sample_pdf(target_len: Option<usize>) -> Vec<u8> {
+    let (mut pdf, offsets) = sample_pdf_objects("1.4");
     let mut xref = b"xref\n0 6\n0000000000 65535 f \n".to_vec();
     for offset in offsets {
         writeln!(xref, "{offset:010} 00000 n ").unwrap();
@@ -191,10 +196,101 @@ async fn invalid_multipart_and_invalid_pdfs_never_write(pool: MySqlPool) {
 }
 
 #[sqlx::test]
+async fn invalid_startxref_targets_never_write(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    for target in [
+        "xref\n",
+        "xref\n0 1\ntrailer\n<< /Size 1 >>\n",
+        "xref\n0 2\n0000000000 65535 f \ntrailer\n<< /Size 2 >>\n",
+        "1 0 obj\n<< /Type /Catalog >>\nendobj\n",
+        "1 0 obj\n<< /Type /XRef /Size 1 /W [1 2 1] >>\nendobj\n",
+        "1 0 obj\n<< /Type /XRef /Length 4 >>\nstream\ndata\nendstream\nendobj\n",
+        "1 0 obj\n<< /Type /XRef /Size 1 /W [1 2 1] /Length 4 >>\nstream\ndata\nendobj\n",
+        "1 0 obj\n<< /Note (abc (/Type /XRef)) /Meta <</Type/XRef>> /Size 1 /W [1 2 1] /Length 4 >>\nstream\ndata\nendstream\nendobj\n",
+    ] {
+        let mut file = b"%PDF-1.5\n".to_vec();
+        let offset = file.len();
+        write!(file, "{target}startxref\n{offset}\n%%EOF\n").unwrap();
+        let result = upload(
+            router(&pool, temp.path()),
+            pdf_part(&file),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert_eq!(result["error"]["code"], "bad_request");
+    }
+    assert_counts(&pool, 0).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[sqlx::test]
+async fn accepts_xref_stream_with_compact_dictionary(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let (mut file, mut offsets) = sample_pdf_objects("1.5");
+    let xref_offset = file.len();
+    offsets.push(xref_offset);
+    file.extend_from_slice(
+        b"6 0 obj\n<</Size 7/Root 1 0 R/W[1 2 2]/Type/XRef/Length 35>>\nstream\n",
+    );
+    file.extend_from_slice(&[0, 0, 0, 255, 255]);
+    for offset in offsets {
+        file.push(1);
+        file.extend_from_slice(&u16::try_from(offset).unwrap().to_be_bytes());
+        file.extend_from_slice(&[0, 0]);
+    }
+    write!(
+        file,
+        "\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n"
+    )
+    .unwrap();
+
+    let reply = upload(
+        router(&pool, temp.path()),
+        part(
+            "file",
+            "r\u{e9}sum\u{e9}.pdf",
+            Some("application/pdf"),
+            &file,
+        ),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+
+    let id = reply["document_id"].as_str().unwrap();
+    assert_eq!(
+        fs::read(temp.path().join(format!("{id}.pdf"))).unwrap(),
+        file
+    );
+    assert_counts(&pool, 1).await;
+}
+
+#[sqlx::test]
 async fn pdf_typed_field_without_filename_never_writes(pool: MySqlPool) {
     let temp = TempDir::new().unwrap();
     let mut body = format!(
         "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Type: application/pdf\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(&sample_pdf(None));
+    body.extend_from_slice(b"\r\n");
+
+    let result = upload(
+        router(&pool, temp.path()),
+        body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+
+    assert_eq!(result["error"]["code"], "bad_request");
+    assert_counts(&pool, 0).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[sqlx::test]
+async fn attachment_disposition_never_writes(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let mut body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: attachment; name=\"file\"; filename=\"sample.pdf\"\r\nContent-Type: application/pdf\r\n\r\n"
     )
     .into_bytes();
     body.extend_from_slice(&sample_pdf(None));
