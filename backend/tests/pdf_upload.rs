@@ -1,4 +1,4 @@
-use std::{fs, io::Write, path::Path};
+use std::{fmt::Write as _, fs, io::Write, path::Path};
 
 use axum::{
     Router,
@@ -31,17 +31,24 @@ fn sample_pdf_objects(
     pages: &str,
     contents: &str,
 ) -> (Vec<u8>, Vec<usize>) {
+    pdf_objects(
+        version,
+        &[
+            catalog,
+            pages,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            contents,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ],
+    )
+}
+
+fn pdf_objects(version: &str, objects: &[impl AsRef<str>]) -> (Vec<u8>, Vec<usize>) {
     let mut pdf = format!("%PDF-{version}\n").into_bytes();
     let mut offsets = Vec::new();
-    for (index, content) in [
-        catalog,
-        pages,
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-        contents,
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    ].into_iter().enumerate() {
+    for (index, content) in objects.iter().enumerate() {
         offsets.push(pdf.len());
-        write!(pdf, "{} 0 obj\n{content}\nendobj\n", index + 1).unwrap();
+        writeln!(pdf, "{} 0 obj\n{}\nendobj", index + 1, content.as_ref()).unwrap();
     }
     (pdf, offsets)
 }
@@ -51,12 +58,17 @@ fn sample_pdf(target_len: Option<usize>) -> Vec<u8> {
 }
 
 fn classic_pdf(catalog: &str, pages: &str, contents: &str, target_len: Option<usize>) -> Vec<u8> {
-    let (mut pdf, offsets) = sample_pdf_objects("1.4", catalog, pages, contents);
-    let mut xref = b"xref\n0 6\n0000000000 65535 f \n".to_vec();
+    let (pdf, offsets) = sample_pdf_objects("1.4", catalog, pages, contents);
+    classic_xref(pdf, offsets, target_len)
+}
+
+fn classic_xref(mut pdf: Vec<u8>, offsets: Vec<usize>, target_len: Option<usize>) -> Vec<u8> {
+    let size = offsets.len() + 1;
+    let mut xref = format!("xref\n0 {size}\n0000000000 65535 f \n").into_bytes();
     for offset in offsets {
         writeln!(xref, "{offset:010} 00000 n ").unwrap();
     }
-    xref.extend_from_slice(b"trailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n");
+    write!(xref, "trailer\n<< /Root 1 0 R /Size {size} >>\nstartxref\n").unwrap();
     if let Some(len) = target_len {
         let digits = 8;
         let padding_end = len - xref.len() - digits - b"\n%%EOF\n".len();
@@ -308,6 +320,145 @@ async fn malformed_page_tree_root_never_writes(pool: MySqlPool) {
     }
     assert_counts(&pool, 0).await;
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[sqlx::test]
+async fn malformed_page_tree_children_never_write(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let directory = temp.path().join("uploads");
+    for pages in [
+        "<< /Type /Pages /Count 2 /Kids [null 3 0 R] >>",
+        "<< /Type /Pages /Count 1 /Kids [6 0 R] >>",
+        "<< /Type /Pages /Count 1 /Kids [3 1 R] >>",
+        "<< /Type /Pages /Count 1 /Kids [5 0 R] >>",
+        "<< /Type /Pages /Count 1 /Kids [<< /Type /Page /Parent 2 0 R >>] >>",
+        "<< /Type /Pages /Count 1 /Kids [2 0 R] >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 3 0 R] >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R] >>",
+    ] {
+        let file = classic_pdf(CATALOG, pages, CONTENTS, None);
+        let result = upload(
+            router(&pool, &directory),
+            pdf_part(&file),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert_eq!(result["error"]["code"], "bad_request", "{pages}");
+    }
+    assert_counts(&pool, 0).await;
+    assert!(!directory.exists());
+}
+
+fn pdf_with_page_tree(objects: &[impl AsRef<str>]) -> Vec<u8> {
+    let (pdf, offsets) = pdf_objects("1.4", objects);
+    classic_xref(pdf, offsets, None)
+}
+
+#[sqlx::test]
+async fn upload_checks_nested_counts_and_preserves_blank_pages(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let directory = temp.path().join("uploads");
+    let mut objects = [
+        CATALOG,
+        "<< /Type /Pages /Count 2 /Kids [3 0 R] /MediaBox [0 0 200 200] >>",
+        "<< /Type /Pages /Parent 2 0 R /Count 1 /Kids [4 0 R 5 0 R] >>",
+        "<< /Type /Page /Parent 3 0 R >>",
+        "<< /Type /Page /Parent 3 0 R /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>",
+        CONTENTS,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ];
+    upload(
+        router(&pool, &directory),
+        pdf_part(&pdf_with_page_tree(&objects)),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    objects[2] = "<< /Type /Pages /Parent 2 0 R /Count 2 /Kids [4 0 R 5 0 R] >>";
+    let blank = objects[3];
+    objects[3] = "<< /Type /Page /Parent 2 0 R >>";
+    upload(
+        router(&pool, &directory),
+        pdf_part(&pdf_with_page_tree(&objects)),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_counts(&pool, 0).await;
+    assert!(!directory.exists());
+
+    objects[3] = blank;
+    let file = pdf_with_page_tree(&objects);
+    let reply = upload(
+        router(&pool, &directory),
+        pdf_part(&file),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let id = reply["document_id"].as_str().unwrap();
+    assert_eq!(fs::read(directory.join(format!("{id}.pdf"))).unwrap(), file);
+    assert_counts(&pool, 1).await;
+}
+
+#[sqlx::test]
+async fn page_tree_over_depth_or_node_budget_never_writes(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let directory = temp.path().join("uploads");
+    let mut deep = vec![CATALOG.to_owned(), PAGES.to_owned()];
+    for n in 3..=65 {
+        deep.push(format!(
+            "<< /Type /Pages /Parent {} 0 R /Count 1 /Kids [{} 0 R] >>",
+            n - 1,
+            n + 1,
+        ));
+    }
+    deep.push("<< /Type /Page /Parent 65 0 R /MediaBox [0 0 200 200] >>".to_owned());
+
+    let mut kids = String::new();
+    for n in 3..=10_002 {
+        write!(kids, "{n} 0 R ").unwrap();
+    }
+    let mut wide = vec![
+        CATALOG.to_owned(),
+        format!("<< /Type /Pages /Count 10000 /Kids [{kids}] /MediaBox [0 0 200 200] >>"),
+    ];
+    wide.resize(10_002, "<< /Type /Page /Parent 2 0 R >>".to_owned());
+
+    for objects in [deep, wide] {
+        upload(
+            router(&pool, &directory),
+            pdf_part(&pdf_with_page_tree(&objects)),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    }
+    assert_counts(&pool, 0).await;
+    assert!(!directory.exists());
+}
+
+#[sqlx::test]
+async fn missing_mime_accepts_bare_pdf_suffix_but_still_checks_bytes(pool: MySqlPool) {
+    let temp = TempDir::new().unwrap();
+    let directory = temp.path().join("uploads");
+    upload(
+        router(&pool, &directory),
+        part("file", ".pdf", None, b"not a PDF"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_counts(&pool, 0).await;
+    assert!(!directory.exists());
+
+    let file = sample_pdf(None);
+    for name in [".pdf", ".PdF"] {
+        let reply = upload(
+            router(&pool, &directory),
+            part("file", name, None, &file),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let id = reply["document_id"].as_str().unwrap();
+        assert_eq!(fs::read(directory.join(format!("{id}.pdf"))).unwrap(), file);
+    }
+    assert_counts(&pool, 2).await;
 }
 
 #[sqlx::test]

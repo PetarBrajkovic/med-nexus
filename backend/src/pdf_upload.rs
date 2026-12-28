@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -11,7 +12,7 @@ use axum::{
     routing::post,
 };
 use laminapdf_cos::{ByteSource, Document, Limits, OpenOptions};
-use laminapdf_syntax::{IndirectHead, Object, Parser, Token};
+use laminapdf_syntax::{IndirectHead, ObjRef, Object, Parser, Token};
 use serde::Serialize;
 use sqlx::MySqlPool;
 use uuid::Uuid;
@@ -21,6 +22,8 @@ use crate::{db, error::AppError};
 pub const UPLOADS_DIR: &str = "data/uploads";
 const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_MULTIPART_BYTES: usize = MAX_FILE_BYTES + 16 * 1024;
+const MAX_PAGE_TREE_LEVELS: usize = 64;
+const MAX_PAGE_TREE_NODES: usize = 10_000;
 
 #[derive(Clone)]
 struct UploadState {
@@ -70,8 +73,8 @@ async fn upload(
         None => {
             !field.headers().contains_key(header::CONTENT_TYPE)
                 && name
-                    .and_then(|name| Path::new(name).extension())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                    .and_then(|name| name.as_bytes().last_chunk::<4>())
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".pdf"))
         }
     };
     if field.name() != Some("file") || name.is_none() || !media_type_ok {
@@ -163,16 +166,51 @@ fn check_pdf_structure(bytes: Arc<Vec<u8>>) -> Option<()> {
     if catalog.get_name("Type") != Some(b"Catalog") {
         return None;
     }
-    let pages = pdf.resolve(catalog.get("Pages")?.as_ref()?).ok()?;
-    let Object::Dict(pages) = pages.as_ref() else {
-        return None;
-    };
-    if pages.get_name("Type") != Some(b"Pages") {
+    let root = catalog.get("Pages")?.as_ref()?;
+    check_page_tree(&pdf, root, None, 0, &mut HashSet::new()).map(|_| ())
+}
+
+fn check_page_tree(
+    pdf: &Document,
+    node: ObjRef,
+    parent: Option<ObjRef>,
+    depth: usize,
+    seen: &mut HashSet<ObjRef>,
+) -> Option<usize> {
+    if depth >= MAX_PAGE_TREE_LEVELS || seen.len() >= MAX_PAGE_TREE_NODES || !seen.insert(node) {
         return None;
     }
-    let count = pdf.deref(pages.get("Count")?).ok()?.as_int()?;
-    let kids = pdf.deref(pages.get("Kids")?).ok()?;
-    (count > 0 && !kids.as_array()?.is_empty()).then_some(())
+    if pdf.base_generation(node.num) != Some(node.gen_nr) {
+        return None;
+    }
+    let object = pdf.object(node.num).ok()?;
+    let Object::Dict(dict) = object.as_ref() else {
+        return None;
+    };
+    if parent.is_some() && dict.get("Parent").and_then(Object::as_ref) != parent {
+        return None;
+    }
+    match dict.get_name("Type")? {
+        b"Page" if parent.is_some() => Some(1),
+        b"Pages" => {
+            let count = usize::try_from(pdf.deref(dict.get("Count")?).ok()?.as_int()?).ok()?;
+            let kids = pdf.deref(dict.get("Kids")?).ok()?;
+            let kids = kids.as_array()?;
+            if kids.is_empty()
+                || kids.len() > count
+                || kids.len() > MAX_PAGE_TREE_NODES - seen.len()
+            {
+                return None;
+            }
+            let leaves = kids.iter().try_fold(0, |leaves, kid| {
+                let leaves =
+                    leaves + check_page_tree(pdf, kid.as_ref()?, Some(node), depth + 1, seen)?;
+                (leaves <= count).then_some(leaves)
+            })?;
+            (leaves == count).then_some(leaves)
+        }
+        _ => None,
+    }
 }
 
 fn final_xref(bytes: &[u8]) -> Option<&[u8]> {

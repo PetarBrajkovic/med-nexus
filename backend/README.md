@@ -136,24 +136,27 @@ The upload subrouter implements `POST /api/documents/pdf`. Submit exactly one
 multipart field named `file` with `Content-Disposition: form-data` and a
 filename: a nonempty PDF of at most **20,971,520 bytes** (20 MiB), with
 `Content-Type: application/pdf` on the part. If the part has no
-MIME header, a case-insensitive `.pdf` filename extension is required. The
-multipart parser's read budget allows a further 16 KiB for framing. Axum's
-multipart parser (Multer 3.1.0) keeps the last value of repeated part headers,
-including `Content-Disposition`. Rust validates that effective value and
-cannot reject a part solely because it has duplicate headers. Clients must
-send only one `Content-Disposition` per part.
+MIME header, the filename must end with `.pdf` (case-insensitive; `.pdf` itself
+is allowed). The multipart parser's read budget allows a further 16 KiB for
+framing. Axum's multipart parser (Multer 3.1.0) keeps the last value of repeated
+part headers, including `Content-Disposition`. Rust validates that effective
+value and cannot reject a part solely because it has duplicate headers. Clients
+must send only one `Content-Disposition` per part.
 
 Rust checks the PDF header and end marker, then uses Lamina PDF's structural reader
 in strict mode (no xref repair) on a blocking thread before writing anything.
-It checks the classic xref table or xref stream, the trailer, and the catalog
-and its `/Pages` root. The root must be a `/Pages` dictionary with a positive
-integer `/Count` and a nonempty `/Kids` array. The reader caps nesting at 64 and
-xref sections at 32; structural stream decoding is limited to 8 MiB per stream
-and 16 MiB per reader call. Upload validation does not resolve children in
-`/Kids`, check `/Count` against the descendants, decode page content streams,
-or attempt text extraction. Files that need repair, exceed the
-structural limits, or require a password can be rejected before queuing.
-Python extraction remains authoritative for readability and text availability.
+It checks the classic xref table or xref stream, the trailer, the catalog and
+its page tree. Each `/Pages` node must list nonempty `/Kids` with unique
+indirect references to `/Page` leaves or `/Pages` branches. Children must link
+back to their parent, and each `/Count` must match the number of descendant
+leaves. A genuine blank `/Page` still counts. The walk is limited to 64 levels
+and 10,000 total nodes, including the root. The reader separately caps object
+nesting at 64 and xref sections at 32; structural stream decoding is limited
+to 8 MiB per stream and 16 MiB per reader call. Upload validation does not
+decode page content streams or attempt text extraction. Files that need repair,
+exceed the structural limits, or require a password can be rejected before
+queuing. Python extraction remains authoritative for readability and text
+availability.
 No patient data, OCR or user-private library: uploaded PDFs go into the shared
 knowledge base.
 
