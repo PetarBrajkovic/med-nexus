@@ -35,8 +35,15 @@ Base `f0334b0727d662eba04d1672439c46f15da8373e`. All planned issues included:
 - Fresh venv from `ai-service/requirements.txt`: `python -m pip check` clean;
   `python -m pytest -q` passed 224 including live disposable Qdrant collections.
 - `npm test` passed 93; `npm run build` passed TypeScript and Vite.
-- Dispatch: one initial worker each, one full independent review allocated to
-  this candidate, no corrections or focused recheck (4 of 8 calls including review).
+- Full review of `67a5fc9` blocked on Unicode email parity and ambiguous `.env`
+  quoting. #80 `614bc3d` documents literal single quotes and tests real startup
+  with a Unicode admin and a password containing spaces and a dollar reference.
+  #82 `dffedaa` aligns both forms with Rust instead of native email validation.
+  On `36874b5`, Rust fmt, locked Clippy and all 7 `--test identity` tests passed;
+  frontend tests passed 99 and the production build passed. The new Unicode case
+  ran in jsdom, not a live session. Other Rust and Python results are unchanged.
+- Dispatch including focused recheck: three initial workers, one correction each
+  for #80 and #82, one full review and one fix-only recheck (7 of 8 calls).
 
 This is not access control yet. No login page is mounted or session issued.
 #83/#84 connect routes, guards, request attribution and navigation next. #85/#86
