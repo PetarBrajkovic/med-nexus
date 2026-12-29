@@ -14,10 +14,9 @@ use axum::{
 use laminapdf_cos::{ByteSource, Document, Limits, OpenOptions};
 use laminapdf_syntax::{IndirectHead, ObjRef, Object, Parser, Token};
 use serde::Serialize;
-use sqlx::MySqlPool;
 use uuid::Uuid;
 
-use crate::{db, error::AppError};
+use crate::{AppState, auth::SignedIn, db, error::AppError};
 
 pub const UPLOADS_DIR: &str = "data/uploads";
 const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
@@ -26,10 +25,7 @@ const MAX_PAGE_TREE_LEVELS: usize = 64;
 const MAX_PAGE_TREE_NODES: usize = 10_000;
 
 #[derive(Clone)]
-struct UploadState {
-    pool: MySqlPool,
-    directory: PathBuf,
-}
+struct UploadDirectory(PathBuf);
 
 #[derive(Serialize)]
 pub(crate) struct Accepted {
@@ -37,15 +33,17 @@ pub(crate) struct Accepted {
     pub document_id: Uuid,
 }
 
-pub fn router(pool: MySqlPool, directory: PathBuf) -> Router {
+pub(crate) fn router(directory: PathBuf) -> Router<AppState> {
     Router::new()
         .route("/documents/pdf", post(upload))
         .layer(DefaultBodyLimit::max(MAX_MULTIPART_BYTES))
-        .with_state(UploadState { pool, directory })
+        .layer(axum::Extension(UploadDirectory(directory)))
 }
 
 async fn upload(
-    State(state): State<UploadState>,
+    SignedIn(user): SignedIn,
+    State(state): State<AppState>,
+    axum::Extension(directory): axum::Extension<UploadDirectory>,
     body: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Result<(StatusCode, Json<Accepted>), AppError> {
     let mut multipart = body.map_err(|_| invalid_upload())?;
@@ -112,9 +110,15 @@ async fn upload(
     .await
     .map_err(|_| AppError::UploadFailed)?
     .ok_or_else(invalid_upload)?;
-    let accepted = tokio::spawn(store(state, original_filename, bytes))
-        .await
-        .map_err(|_| AppError::UploadFailed)??;
+    let accepted = tokio::spawn(store(
+        state.pool,
+        directory.0,
+        user.id,
+        original_filename,
+        bytes,
+    ))
+    .await
+    .map_err(|_| AppError::UploadFailed)??;
     Ok((StatusCode::ACCEPTED, Json(accepted)))
 }
 
@@ -234,23 +238,26 @@ fn final_xref(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 async fn store(
-    state: UploadState,
+    pool: sqlx::MySqlPool,
+    directory: PathBuf,
+    actor: u64,
     original_filename: Option<String>,
     bytes: Arc<Vec<u8>>,
 ) -> Result<Accepted, AppError> {
     let document_id = Uuid::new_v4();
-    let path = state.directory.join(format!("{document_id}.pdf"));
+    let path = directory.join(format!("{document_id}.pdf"));
     let stored_path = path.to_str().ok_or(AppError::UploadFailed)?;
-    let mut tx = state.pool.begin().await.map_err(registration_error)?;
+    let mut tx = pool.begin().await.map_err(registration_error)?;
     let job_id = db::pdf::register(
         &mut tx,
         document_id,
         stored_path,
         original_filename.as_deref(),
+        actor,
     )
     .await
     .map_err(registration_error)?;
-    let stored = tokio::task::spawn_blocking(move || write_file(&state.directory, &path, &bytes))
+    let stored = tokio::task::spawn_blocking(move || write_file(&directory, &path, &bytes))
         .await
         .map_err(|_| AppError::UploadFailed)?;
     if let Err(error) = stored {

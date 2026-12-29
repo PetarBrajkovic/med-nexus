@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
+    auth::{Admin, SignedIn, require_admin},
     db::{
         documents::{self, NewPubmedDocument},
         jobs,
@@ -36,6 +37,7 @@ static PUBMED_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 const BATCH_SIZE: usize = 200;
 
 pub(crate) async fn status(
+    SignedIn(user): SignedIn,
     State(state): State<AppState>,
     path: Result<Path<u64>, PathRejection>,
 ) -> Result<Response, AppError> {
@@ -46,6 +48,9 @@ pub(crate) async fn status(
     let job = jobs::find(&state.pool, id)
         .await?
         .ok_or(AppError::NotFound)?;
+    if job.kind != "pdf" {
+        require_admin(&user)?;
+    }
     Ok(Json(job).into_response())
 }
 
@@ -73,6 +78,7 @@ pub(crate) struct Accepted {
 }
 
 pub(crate) async fn pubmed(
+    Admin(user): Admin,
     State(state): State<AppState>,
     body: Result<Json<ImportRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Accepted>), AppError> {
@@ -88,26 +94,31 @@ pub(crate) async fn pubmed(
             "expected PMIDs or a query and limit".into(),
         ));
     }
-    let job_id = jobs::create_pubmed(&state.pool, &request).await?;
+    let job_id = jobs::create_pubmed(&state.pool, &request, user.id).await?;
     launch(state.pool.clone(), job_id, run(state, job_id, request));
     Ok((StatusCode::ACCEPTED, Json(Accepted { job_id })))
 }
 
 pub(crate) async fn retry(
+    SignedIn(user): SignedIn,
     State(state): State<AppState>,
     path: Result<Path<u64>, PathRejection>,
 ) -> Result<Response, AppError> {
     let Path(job_id) = path.map_err(|error| AppError::BadRequest(error.to_string()))?;
-    if let Some(accepted) = pdf_ingest::retry(&state, job_id).await? {
+    let job = jobs::find(&state.pool, job_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if job.kind == "pdf" {
+        let accepted = pdf_ingest::retry(&state, job_id)
+            .await?
+            .ok_or(AppError::NotFound)?;
         return Ok((StatusCode::ACCEPTED, Json(accepted)).into_response());
     }
+    require_admin(&user)?;
     if !jobs::reopen_pubmed(&state.pool, job_id).await? {
         let job = jobs::find(&state.pool, job_id)
             .await?
             .ok_or(AppError::NotFound)?;
-        if job.kind != "pubmed" && job.status != "running" {
-            return Err(AppError::BadRequest("expected a PubMed job".into()));
-        }
         if job.status == "interrupted" && job.total == 0 {
             return Err(AppError::ImportUnresolved);
         }
@@ -413,7 +424,9 @@ mod tests {
 
     #[sqlx::test]
     async fn panic_preserves_progress_and_retries_the_terminal_write(pool: MySqlPool) {
-        let id = jobs::create_pubmed(&pool, &serde_json::json!({"pmids":["1","2"]}))
+        let actor = sqlx::query("INSERT INTO users (email, password_hash, role) VALUES ('admin@example.org', '', 'admin')")
+            .execute(&pool).await.unwrap().last_insert_id();
+        let id = jobs::create_pubmed(&pool, &serde_json::json!({"pmids":["1","2"]}), actor)
             .await
             .unwrap();
         jobs::progress(

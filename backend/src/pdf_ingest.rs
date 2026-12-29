@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
+    auth::SignedIn,
     db::{
         jobs,
         pdf::{self, PdfJob, PdfSummary, SectionSummary},
@@ -171,6 +172,7 @@ pub(crate) async fn retry(state: &AppState, id: u64) -> Result<Option<Accepted>,
 }
 
 pub(crate) async fn summary(
+    SignedIn(_): SignedIn,
     State(state): State<AppState>,
     path: Result<Path<Uuid>, PathRejection>,
 ) -> Result<Json<PdfSummary>, AppError> {

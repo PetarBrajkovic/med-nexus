@@ -133,9 +133,9 @@ without looking up related articles again. If expansion fails, the job is
 `interrupted` with zero total and nothing imported. Retry returns `409`
 (`import_unresolved`); submit a new import instead.
 
-## Browser PDF upload (#74; not mounted until #77)
+## Browser PDF upload
 
-The upload subrouter implements `POST /api/documents/pdf`. Submit exactly one
+The API implements `POST /api/documents/pdf`. Submit exactly one
 multipart field named `file` with `Content-Disposition: form-data` and a
 filename: a nonempty PDF of at most **20,971,520 bytes** (20 MiB), with
 `Content-Type: application/pdf` on the part. If the part has no
@@ -175,7 +175,7 @@ returns `413` (`upload_too_large`); storage or registration errors return `500`
 envelope. The client filename is display metadata only. Do not send it back
 as HTML, use it as a path or include it in diagnostic logs.
 
-### Proposed F7 contract (#77/#78)
+### PDF job status and summaries
 
 Poll `GET /api/imports/42`, using the existing job response plus `document_id`,
 `document_status`, `retryable` and `error` for PDF jobs only. A single PDF has
@@ -228,10 +228,8 @@ is available. Label these as generated summaries, not original evidence.
 
 ### Worker handoff and storage
 
-- Mount `pdf_upload::router` under `/api` only once job processing and retry are
-  connected. Pass `pdf_upload::UPLOADS_DIR` (`data/uploads`, relative to the
-  backend working directory) and keep it outside the SPA's static tree. Apply
-  the session and Origin rules from ADR 0003 when wiring browser auth.
+- Uploads are stored in `data/uploads`, relative to the backend working
+  directory and outside the SPA's static tree.
 - Registration writes a `queued` job (`params.document_id`) and a `pending`
   document in one transaction. The staged file is synced and published without
   overwriting an existing file before committing both rows. Restart recovery
@@ -251,10 +249,10 @@ is available. Label these as generated summaries, not original evidence.
 - `db::pdf::save_summary` replaces ordered section rows and the document summary
   atomically; retries cannot append duplicates. PubMed abstracts skip this path.
 
-For a local demo before #77, run `SQLX_OFFLINE=true cargo test --test pdf_upload`
+To verify uploads and processing, run `SQLX_OFFLINE=true cargo test --test pdf_upload`
 from `backend/` with the disposable SQLx test configuration. It exercises the
-multipart route, files, registered rows and summary round-trip without exposing
-an upload endpoint in the running application.
+multipart route, files, registered rows and summary round-trip in disposable
+MySQL with a test AI server.
 
 ### Reproduce the shared escaped-name fixture
 
@@ -275,12 +273,12 @@ assert [page.extract_text().strip() for page in pdf.pages] == ["Example"]
 PY
 ```
 
-The Rust test constructs the PDF, posts it to the unmounted upload subrouter,
+The Rust test constructs the PDF, posts it to the upload route,
 and compares the stored bytes with the exported fixture. The PDF uses escaped
 names in the xref stream dictionary (`/Ty#70e/X#52ef`) and contains one synthetic
 page. No Python server or live application database is needed.
 
-## Browser identity payloads (#80; routes arrive in #83)
+## Browser sessions
 
 `POST /api/register` and `POST /api/login` use `Content-Type: application/json`
 with the same body:
@@ -296,6 +294,37 @@ and domain with one `@` and no whitespace or control characters, and limits it t
 Unicode characters in the password, with no composition rules. Passwords are
 used exactly as provided and stored only as salted Argon2id hashes. Invalid login
 credentials return the same message: `Wrong email or password`.
+
+Register returns `201` and does not sign in. Login returns `200` with
+`{"email":"reader@example.org","role":"user"}` and a session cookie. `GET /api/me`
+returns the same profile, with the current role from MySQL. `POST /api/logout`
+takes no body and returns `204`, deleting the session and clearing the cookie.
+Protected routes return `401` without a valid session. Ordinary users can search,
+ask, upload PDFs, read summaries and poll or retry PDF jobs. PubMed import, status
+and retry require an admin (`403` otherwise). Both retry routes are bodyless and
+keep the original job's `started_by`; PDF documents also keep their `uploaded_by`.
+Health and SPA routes remain public.
+
+Use the same origin in the browser and preserve `Origin` through the Vite proxy.
+Mutations (including uploads) require an exact trusted `Origin`. By default Rust
+trusts its HTTP bind address, plus the `localhost` alias and `localhost:5173` /
+`127.0.0.1:5173` for Vite when bound to loopback. Set `TRUSTED_ORIGINS` to replace
+those defaults for a different browser origin or Vite port. Use comma-separated
+origins with no path or trailing slash. For an HTTPS deployment, list only HTTPS
+origins so the cookie is also marked `Secure`.
+
+The cookie is `HttpOnly` and `SameSite=Lax`. Login rotates its opaque ID. Session
+activity on protected API routes refreshes the eight-hour idle timeout in MySQL
+and in the cookie on non-server-error responses. A CLI client must supply
+`Origin` on mutations and use a cookie jar for login and subsequent requests. For example:
+
+```sh
+base=http://127.0.0.1:3000
+# Use a disposable demo account; do not put a real password in shell history.
+curl -c cookies.txt -H "Origin: $base" -H "Content-Type: application/json" \
+  -d '{"email":"reader@example.org","password":"example phrase"}' "$base/api/login"
+curl -b cookies.txt -c cookies.txt "$base/api/me"
+```
 
 To bootstrap the first admin, set both `ADMIN_SEED_EMAIL` and
 `ADMIN_SEED_PASSWORD` before startup. The same email and password rules apply.

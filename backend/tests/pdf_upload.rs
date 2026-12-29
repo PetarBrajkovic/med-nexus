@@ -1,3 +1,5 @@
+mod common;
+
 use std::{fmt::Write as _, fs, io::Write, path::Path};
 
 use axum::{
@@ -6,10 +8,12 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use backend::{
+    app_with_uploads,
     db::{
         self,
         pdf::{PdfSummary, SectionSummary, find_summary, save_summary},
     },
+    identity::Role,
     pdf_upload,
 };
 use serde_json::{Value, json};
@@ -104,11 +108,9 @@ fn finish(body: &mut Vec<u8>) {
     write!(body, "--{BOUNDARY}--\r\n").unwrap();
 }
 
-fn router(pool: &MySqlPool, directory: &Path) -> Router {
-    Router::new().nest(
-        "/api",
-        pdf_upload::router(pool.clone(), directory.to_owned()),
-    )
+async fn router(pool: &MySqlPool, directory: &Path) -> Router {
+    let state = common::state(pool.clone(), Path::new("."), "http://127.0.0.1:1");
+    common::signed_in(app_with_uploads(state, directory.into()), pool, Role::User).await
 }
 
 async fn send(api: Router, body: Vec<u8>, expected: StatusCode) -> Value {
@@ -146,7 +148,7 @@ async fn unsafe_name_cannot_choose_the_path_and_the_job_is_queued(pool: MySqlPoo
     let directory = root.path().join(pdf_upload::UPLOADS_DIR);
     let file = sample_pdf(None);
     let reply = upload(
-        router(&pool, &directory),
+        router(&pool, &directory).await,
         part("file", "../..\\sentinel.PDF", None, &file),
         StatusCode::ACCEPTED,
     )
@@ -181,6 +183,23 @@ async fn unsafe_name_cannot_choose_the_path_and_the_job_is_queued(pool: MySqlPoo
         job,
         ("pdf".into(), "queued".into(), json!({"document_id":id}), 1)
     );
+    let actors: (String, String) = sqlx::query_as(
+        "SELECT uploader.email, starter.email FROM documents d
+         JOIN ingest_jobs j ON j.id = d.ingest_job_id
+         JOIN users uploader ON uploader.id = d.uploaded_by
+         JOIN users starter ON starter.id = j.started_by WHERE d.id = ?",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        actors,
+        (
+            "fixture-user@example.org".into(),
+            "fixture-user@example.org".into()
+        )
+    );
     assert_eq!(db::interrupt_running(&pool).await.unwrap(), 0);
     assert_counts(&pool, 1).await;
 }
@@ -203,7 +222,7 @@ async fn invalid_multipart_and_invalid_pdfs_never_write(pool: MySqlPool) {
         extra,
     ] {
         let result = upload(
-            router(&pool, temp.path()),
+            router(&pool, temp.path()).await,
             body,
             StatusCode::UNPROCESSABLE_ENTITY,
         )
@@ -211,7 +230,7 @@ async fn invalid_multipart_and_invalid_pdfs_never_write(pool: MySqlPool) {
         assert_eq!(result["error"]["code"], "bad_request");
     }
     send(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         pdf_part(&file),
         StatusCode::UNPROCESSABLE_ENTITY,
     )
@@ -237,7 +256,7 @@ async fn invalid_startxref_targets_never_write(pool: MySqlPool) {
         let offset = file.len();
         write!(file, "{target}startxref\n{offset}\n%%EOF\n").unwrap();
         let result = upload(
-            router(&pool, temp.path()),
+            router(&pool, temp.path()).await,
             pdf_part(&file),
             StatusCode::UNPROCESSABLE_ENTITY,
         )
@@ -270,7 +289,7 @@ async fn invalid_trailer_or_catalog_never_writes(pool: MySqlPool) {
         writeln!(file, "trailer\n{dictionary}").unwrap();
         file.extend_from_slice(&valid[startxref..]);
         let result = upload(
-            router(&pool, temp.path()),
+            router(&pool, temp.path()).await,
             pdf_part(&file),
             StatusCode::UNPROCESSABLE_ENTITY,
         )
@@ -286,7 +305,7 @@ async fn catalog_with_missing_page_tree_never_writes(pool: MySqlPool) {
     let temp = TempDir::new().unwrap();
     let file = classic_pdf("<< /Type /Catalog /Pages 6 0 R >>", PAGES, CONTENTS, None);
     let result = upload(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         pdf_part(&file),
         StatusCode::UNPROCESSABLE_ENTITY,
     )
@@ -311,7 +330,7 @@ async fn malformed_page_tree_root_never_writes(pool: MySqlPool) {
     ] {
         let file = classic_pdf(CATALOG, pages, CONTENTS, None);
         let result = upload(
-            router(&pool, temp.path()),
+            router(&pool, temp.path()).await,
             pdf_part(&file),
             StatusCode::UNPROCESSABLE_ENTITY,
         )
@@ -338,7 +357,7 @@ async fn malformed_page_tree_children_never_write(pool: MySqlPool) {
     ] {
         let file = classic_pdf(CATALOG, pages, CONTENTS, None);
         let result = upload(
-            router(&pool, &directory),
+            router(&pool, &directory).await,
             pdf_part(&file),
             StatusCode::UNPROCESSABLE_ENTITY,
         )
@@ -368,7 +387,7 @@ async fn upload_checks_nested_counts_and_preserves_blank_pages(pool: MySqlPool) 
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ];
     upload(
-        router(&pool, &directory),
+        router(&pool, &directory).await,
         pdf_part(&pdf_with_page_tree(&objects)),
         StatusCode::UNPROCESSABLE_ENTITY,
     )
@@ -377,7 +396,7 @@ async fn upload_checks_nested_counts_and_preserves_blank_pages(pool: MySqlPool) 
     let blank = objects[3];
     objects[3] = "<< /Type /Page /Parent 2 0 R >>";
     upload(
-        router(&pool, &directory),
+        router(&pool, &directory).await,
         pdf_part(&pdf_with_page_tree(&objects)),
         StatusCode::UNPROCESSABLE_ENTITY,
     )
@@ -388,7 +407,7 @@ async fn upload_checks_nested_counts_and_preserves_blank_pages(pool: MySqlPool) 
     objects[3] = blank;
     let file = pdf_with_page_tree(&objects);
     let reply = upload(
-        router(&pool, &directory),
+        router(&pool, &directory).await,
         pdf_part(&file),
         StatusCode::ACCEPTED,
     )
@@ -424,7 +443,7 @@ async fn page_tree_over_depth_or_node_budget_never_writes(pool: MySqlPool) {
 
     for objects in [deep, wide] {
         upload(
-            router(&pool, &directory),
+            router(&pool, &directory).await,
             pdf_part(&pdf_with_page_tree(&objects)),
             StatusCode::UNPROCESSABLE_ENTITY,
         )
@@ -439,7 +458,7 @@ async fn missing_mime_accepts_bare_pdf_suffix_but_still_checks_bytes(pool: MySql
     let temp = TempDir::new().unwrap();
     let directory = temp.path().join("uploads");
     upload(
-        router(&pool, &directory),
+        router(&pool, &directory).await,
         part("file", ".pdf", None, b"not a PDF"),
         StatusCode::UNPROCESSABLE_ENTITY,
     )
@@ -450,7 +469,7 @@ async fn missing_mime_accepts_bare_pdf_suffix_but_still_checks_bytes(pool: MySql
     let file = sample_pdf(None);
     for name in [".pdf", ".PdF"] {
         let reply = upload(
-            router(&pool, &directory),
+            router(&pool, &directory).await,
             part("file", name, None, &file),
             StatusCode::ACCEPTED,
         )
@@ -471,7 +490,7 @@ async fn page_content_is_not_decoded_at_upload(pool: MySqlPool) {
         None,
     );
     upload(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         pdf_part(&file),
         StatusCode::ACCEPTED,
     )
@@ -489,7 +508,7 @@ async fn catalog_over_nesting_budget_never_writes(pool: MySqlPool) {
     );
     let file = classic_pdf(&catalog, PAGES, CONTENTS, None);
     let result = upload(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         pdf_part(&file),
         StatusCode::UNPROCESSABLE_ENTITY,
     )
@@ -533,7 +552,7 @@ async fn accepts_xref_stream_with_escaped_names(pool: MySqlPool) {
     }
     let temp = TempDir::new().unwrap();
     let reply = upload(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         pdf_part(&file),
         StatusCode::ACCEPTED,
     )
@@ -552,7 +571,7 @@ async fn accepts_xref_stream_with_compact_dictionary(pool: MySqlPool) {
     let file = xref_stream_pdf("/Type/XRef");
 
     let reply = upload(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         part(
             "file",
             "r\u{e9}sum\u{e9}.pdf",
@@ -582,7 +601,7 @@ async fn pdf_typed_field_without_filename_never_writes(pool: MySqlPool) {
     body.extend_from_slice(b"\r\n");
 
     let result = upload(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         body,
         StatusCode::UNPROCESSABLE_ENTITY,
     )
@@ -604,7 +623,7 @@ async fn attachment_disposition_never_writes(pool: MySqlPool) {
     body.extend_from_slice(b"\r\n");
 
     let result = upload(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         body,
         StatusCode::UNPROCESSABLE_ENTITY,
     )
@@ -630,7 +649,7 @@ async fn last_content_disposition_controls_multipart_validation(pool: MySqlPool)
     };
 
     let result = upload(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         body("form-data", "attachment"),
         StatusCode::UNPROCESSABLE_ENTITY,
     )
@@ -640,7 +659,7 @@ async fn last_content_disposition_controls_multipart_validation(pool: MySqlPool)
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
 
     let reply = upload(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         body("attachment", "form-data"),
         StatusCode::ACCEPTED,
     )
@@ -656,7 +675,7 @@ async fn last_content_disposition_controls_multipart_validation(pool: MySqlPool)
 #[sqlx::test]
 async fn enforces_file_limit_separately_from_multipart_overhead(pool: MySqlPool) {
     let temp = TempDir::new().unwrap();
-    let api = router(&pool, temp.path());
+    let api = router(&pool, temp.path()).await;
     for len in [LIMIT + 1, LIMIT + 16 * 1024 + 1] {
         let result = upload(
             api.clone(),
@@ -697,7 +716,7 @@ async fn document_insert_failure_rolls_back_job_without_a_file(pool: MySqlPool) 
         .await
         .unwrap();
     let reply = upload(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         pdf_part(&sample_pdf(None)),
         StatusCode::INTERNAL_SERVER_ERROR,
     )
@@ -716,7 +735,7 @@ async fn filesystem_failure_rolls_back_job_and_document(pool: MySqlPool) {
     let blocked_directory = temp.path().join("uploads");
     fs::write(&blocked_directory, "leave intact").unwrap();
     let reply = upload(
-        router(&pool, &blocked_directory),
+        router(&pool, &blocked_directory).await,
         pdf_part(&sample_pdf(None)),
         StatusCode::INTERNAL_SERVER_ERROR,
     )
@@ -788,7 +807,7 @@ async fn migration_upgrades_existing_pubmed_rows_without_changing_job_defaults(p
 async fn summaries_preserve_order_and_replace_atomically_on_retry(pool: MySqlPool) {
     let temp = TempDir::new().unwrap();
     let reply = upload(
-        router(&pool, temp.path()),
+        router(&pool, temp.path()).await,
         pdf_part(&sample_pdf(None)),
         StatusCode::ACCEPTED,
     )
@@ -843,10 +862,8 @@ async fn summaries_preserve_order_and_replace_atomically_on_retry(pool: MySqlPoo
 
 mod ingest {
     use super::*;
-    use backend::{
-        AppState, app_with_uploads, config::Config, pdf_ingest::run_worker, python::PythonClient,
-    };
-    use std::{sync::Arc, time::Duration};
+    use backend::{AppState, pdf_ingest::run_worker};
+    use std::time::Duration;
     use tokio::task::JoinHandle;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -867,17 +884,13 @@ mod ingest {
         async fn new(pool: MySqlPool) -> Self {
             let ai = MockServer::start().await;
             let root = TempDir::new().unwrap();
-            let state = AppState {
-                pool,
-                python: PythonClient::new(&ai.uri()).unwrap(),
-                config: Arc::new(Config {
-                    database_url: String::new(),
-                    python_url: ai.uri(),
-                    bind_address: "127.0.0.1:0".parse().unwrap(),
-                    static_dir: root.path().join("dist"),
-                }),
-            };
-            let api = app_with_uploads(state.clone(), root.path().join("uploads"));
+            let state = common::state(pool.clone(), &root.path().join("dist"), &ai.uri());
+            let api = common::signed_in(
+                app_with_uploads(state.clone(), root.path().join("uploads")),
+                &pool,
+                Role::User,
+            )
+            .await;
             let (pdf, offsets) = pdf_objects(
                 "1.4",
                 &[
@@ -911,26 +924,36 @@ mod ingest {
             )
         }
 
-        async fn call(&self, method: &str, endpoint: String, expected: StatusCode) -> Value {
+        async fn call(api: &Router, method: &str, endpoint: String, expected: StatusCode) -> Value {
             let req = Request::builder()
                 .method(method)
                 .uri(endpoint)
                 .body(Body::empty())
                 .unwrap();
-            let res = self.api.clone().oneshot(req).await.unwrap();
+            let res = api.clone().oneshot(req).await.unwrap();
             assert_eq!(res.status(), expected);
             serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap()
         }
 
         async fn status(&self, id: u64) -> Value {
-            self.call("GET", format!("/api/imports/{id}"), StatusCode::OK)
-                .await
+            Self::call(
+                &self.api,
+                "GET",
+                format!("/api/imports/{id}"),
+                StatusCode::OK,
+            )
+            .await
         }
 
         async fn completed(&self, id: u64) -> Value {
+            Self::wait_for_completion(&self.api, id).await
+        }
+
+        async fn wait_for_completion(api: &Router, id: u64) -> Value {
             tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
-                    let job = self.status(id).await;
+                    let job =
+                        Self::call(api, "GET", format!("/api/imports/{id}"), StatusCode::OK).await;
                     match job["status"].as_str().unwrap() {
                         "completed" => return job,
                         "queued" | "running" => tokio::time::sleep(Duration::from_millis(25)).await,
@@ -943,13 +966,23 @@ mod ingest {
         }
 
         async fn retry(&self, id: u64, expected: StatusCode) -> Value {
-            self.call("POST", format!("/api/imports/{id}/retry"), expected)
-                .await
+            Self::call(
+                &self.api,
+                "POST",
+                format!("/api/imports/{id}/retry"),
+                expected,
+            )
+            .await
         }
 
         async fn summary(&self, id: Uuid, expected: StatusCode) -> Value {
-            self.call("GET", format!("/api/documents/{id}/summary"), expected)
-                .await
+            Self::call(
+                &self.api,
+                "GET",
+                format!("/api/documents/{id}/summary"),
+                expected,
+            )
+            .await
         }
 
         async fn mock_extract(&self, response: ResponseTemplate) {
@@ -1138,8 +1171,13 @@ mod ingest {
             );
         }
         assert_eq!(demo.ai.received_requests().await.unwrap().len(), 1);
-        demo.call("GET", "/api/imports/9999".into(), StatusCode::NOT_FOUND)
-            .await;
+        Demo::call(
+            &demo.api,
+            "GET",
+            "/api/imports/9999".into(),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
         demo.retry(9999, StatusCode::NOT_FOUND).await;
     }
 
@@ -1193,13 +1231,19 @@ mod ingest {
             .header("content-type", "application/json")
             .body(Body::from(r#"{"pmids":["42"]}"#))
             .unwrap();
-        let response = demo.api.clone().oneshot(req).await.unwrap();
+        let admin = common::signed_in(
+            app_with_uploads(demo.state.clone(), demo.root.path().join("uploads")),
+            &demo.state.pool,
+            Role::Admin,
+        )
+        .await;
+        let response = admin.clone().oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let accepted: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         let pubmed = accepted["job_id"].as_u64().unwrap();
         assert_eq!(accepted, json!({"job_id":pubmed}));
-        let done = demo.completed(pubmed).await;
+        let done = Demo::wait_for_completion(&admin, pubmed).await;
         assert_eq!(
             done,
             json!({"id":pubmed,"kind":"pubmed","status":"completed","total":1,"indexed":1,"failed":0,"skipped":0,
@@ -1256,6 +1300,15 @@ mod ingest {
         );
         assert_eq!(demo.completed(pdf).await["indexed"], 1);
         demo.summary(pdf_id, StatusCode::OK).await;
-        assert_eq!(demo.status(pubmed).await, done);
+        assert_eq!(
+            Demo::call(
+                &admin,
+                "GET",
+                format!("/api/imports/{pubmed}"),
+                StatusCode::OK
+            )
+            .await,
+            done
+        );
     }
 }

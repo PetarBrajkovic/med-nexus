@@ -1,10 +1,12 @@
-use std::{fs, net::TcpListener, path::Path, sync::Arc, time::Duration};
+mod common;
+
+use std::{fs, net::TcpListener, path::Path, time::Duration};
 
 use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header::CONTENT_TYPE},
 };
-use backend::{AppState, app, config::Config, python::PythonClient};
+use backend::{AppState, app, identity::Role, python::PythonClient};
 use serde_json::{Value, json};
 use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
 use tempfile::TempDir;
@@ -32,18 +34,7 @@ struct Reply {
     body: String,
 }
 
-fn state(pool: MySqlPool, static_dir: &Path, python_url: &str) -> AppState {
-    AppState {
-        pool,
-        python: PythonClient::new(python_url).unwrap(),
-        config: Arc::new(Config {
-            database_url: String::new(),
-            python_url: python_url.into(),
-            bind_address: "127.0.0.1:0".parse().unwrap(),
-            static_dir: static_dir.into(),
-        }),
-    }
-}
+use common::{signed_in, state};
 
 fn unreachable_pool() -> MySqlPool {
     MySqlPoolOptions::new()
@@ -171,12 +162,21 @@ async fn unknown_api_path_is_404_not_index() {
     }
 }
 
-#[tokio::test]
-async fn pdf_upload_rejects_non_multipart_at_api_route() {
-    let res = send(Method::POST, "/api/documents/pdf").await;
-    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+#[sqlx::test]
+async fn pdf_upload_rejects_non_multipart_at_api_route(pool: MySqlPool) {
+    let state = state(pool.clone(), Path::new("."), "http://127.0.0.1:1");
+    let res = signed_in(app(state), &pool, Role::User)
+        .await
+        .oneshot(
+            Request::post("/api/documents/pdf")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
-        res.body,
+        to_bytes(res.into_body(), 4096).await.unwrap(),
         r#"{"error":{"code":"bad_request","message":"Invalid request."}}"#
     );
 }
@@ -221,7 +221,12 @@ async fn post_json_text(
         .header(CONTENT_TYPE, "application/json")
         .body(body.into())
         .unwrap();
-    let response = app(state).oneshot(request).await.unwrap();
+    let pool = state.pool.clone();
+    let response = signed_in(app(state), &pool, Role::User)
+        .await
+        .oneshot(request)
+        .await
+        .unwrap();
     assert_eq!(response.status(), expected);
     assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
     serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
@@ -271,8 +276,8 @@ async fn search_enriches_ranked_chunks_and_skips_missing_documents(pool: MySqlPo
     );
 }
 
-#[tokio::test]
-async fn search_rejects_invalid_requests_before_calling_python() {
+#[sqlx::test]
+async fn search_rejects_invalid_requests_before_calling_python(pool: MySqlPool) {
     let python = MockServer::start().await;
     for request in [
         json!({"query":"","top_k":8}),
@@ -283,7 +288,7 @@ async fn search_rejects_invalid_requests_before_calling_python() {
         json!({"query":"trial","top_k":8,"retrieval":"dense","rerank":false}),
     ] {
         let response = search(
-            unreachable_pool(),
+            pool.clone(),
             &python,
             request,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -297,8 +302,8 @@ async fn search_rejects_invalid_requests_before_calling_python() {
     assert!(python.received_requests().await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn search_accepts_both_limits_and_skips_mysql_for_empty_results() {
+#[sqlx::test]
+async fn search_accepts_both_limits_and_skips_mysql_for_empty_results(pool: MySqlPool) {
     let python = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/search"))
@@ -308,13 +313,13 @@ async fn search_accepts_both_limits_and_skips_mysql_for_empty_results() {
         .await;
     for top_k in [1, 20] {
         let request = json!({"query":"trial","top_k":top_k});
-        let response = search(unreachable_pool(), &python, request, StatusCode::OK).await;
+        let response = search(pool.clone(), &python, request, StatusCode::OK).await;
         assert_eq!(response, json!({"results":[]}));
     }
 }
 
-#[tokio::test]
-async fn search_returns_browser_error_without_python_detail() {
+#[sqlx::test]
+async fn search_returns_browser_error_without_python_detail(pool: MySqlPool) {
     let python = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/search"))
@@ -323,13 +328,7 @@ async fn search_returns_browser_error_without_python_detail() {
         .mount(&python)
         .await;
     let request = json!({"query":"trial","top_k":8});
-    let response = search(
-        unreachable_pool(),
-        &python,
-        request,
-        StatusCode::BAD_GATEWAY,
-    )
-    .await;
+    let response = search(pool.clone(), &python, request, StatusCode::BAD_GATEWAY).await;
     assert_eq!(
         response,
         json!({"error":{"code":"ai_failure","message":"The AI service could not complete the request."}})
@@ -380,17 +379,11 @@ async fn ask(state: AppState, expected: StatusCode) -> Value {
     post_json(state, "/api/answer", json!({"question":QUESTION}), expected).await
 }
 
-async fn answer_without_db(python_url: &str) -> AppState {
-    let pool = unreachable_pool();
-    pool.close().await;
-    state(pool, Path::new("."), python_url)
-}
-
-async fn reject_upstream_answer(upstream: Value) -> Value {
+async fn reject_upstream_answer(pool: MySqlPool, upstream: Value) -> Value {
     let python = MockServer::start().await;
     mock_answer(&python, ResponseTemplate::new(200).set_body_json(upstream)).await;
     ask(
-        answer_without_db(&python.uri()).await,
+        state(pool.clone(), Path::new("."), &python.uri()),
         StatusCode::BAD_GATEWAY,
     )
     .await
@@ -433,8 +426,8 @@ async fn answer_enriches_citations_by_document_and_preserves_original_chunks(poo
     assert_eq!(result, expected);
 }
 
-#[tokio::test]
-async fn answer_preserves_abstention_with_or_without_weak_chunks_without_mysql() {
+#[sqlx::test]
+async fn answer_preserves_abstention_with_or_without_weak_chunks(pool: MySqlPool) {
     let empty = abstained();
     let mut weak = abstained();
     weak["chunks"] = json!([
@@ -443,21 +436,25 @@ async fn answer_preserves_abstention_with_or_without_weak_chunks_without_mysql()
     for expected in [empty, weak] {
         let python = MockServer::start().await;
         mock_answer(&python, ResponseTemplate::new(200).set_body_json(&expected)).await;
-        let result = ask(answer_without_db(&python.uri()).await, StatusCode::OK).await;
+        let result = ask(
+            state(pool.clone(), Path::new("."), &python.uri()),
+            StatusCode::OK,
+        )
+        .await;
         assert_eq!(result, expected);
     }
 }
 
-#[tokio::test]
-async fn answer_rejects_abstention_without_an_explicit_answer() {
+#[sqlx::test]
+async fn answer_rejects_abstention_without_an_explicit_answer(pool: MySqlPool) {
     let mut upstream = abstained();
     upstream.as_object_mut().unwrap().remove("answer");
-    let result = reject_upstream_answer(upstream).await;
+    let result = reject_upstream_answer(pool.clone(), upstream).await;
     assert_eq!(result, invalid_answer());
 }
 
-#[tokio::test]
-async fn answer_rejects_positional_upstream_responses() {
+#[sqlx::test]
+async fn answer_rejects_positional_upstream_responses(pool: MySqlPool) {
     let response = answered();
     for upstream in [
         json!([true, "insufficient_evidence", null, [], [], []]),
@@ -470,13 +467,13 @@ async fn answer_rejects_positional_upstream_responses() {
             response["chunks"]
         ]),
     ] {
-        let result = reject_upstream_answer(upstream).await;
+        let result = reject_upstream_answer(pool.clone(), upstream).await;
         assert_eq!(result, invalid_answer());
     }
 }
 
-#[tokio::test]
-async fn answer_rejects_positional_records_inside_upstream_objects() {
+#[sqlx::test]
+async fn answer_rejects_positional_records_inside_upstream_objects(pool: MySqlPool) {
     let mut weak = abstained();
     weak["chunks"] = json!([[TRIAL, 7, "Original weak evidence.", 2, null, 0.08]]);
     let mut finding = answered();
@@ -488,13 +485,13 @@ async fn answer_rejects_positional_records_inside_upstream_objects() {
         ("finding", finding),
         ("citation", citation),
     ] {
-        let result = reject_upstream_answer(upstream).await;
+        let result = reject_upstream_answer(pool.clone(), upstream).await;
         assert_eq!(result, invalid_answer(), "{record}");
     }
 }
 
-#[tokio::test]
-async fn answer_rejects_invalid_references_and_inconsistent_states_before_mysql() {
+#[sqlx::test]
+async fn answer_rejects_invalid_references_and_inconsistent_states_before_mysql(pool: MySqlPool) {
     for (pointer, value) in [
         ("/abstained", json!(true)),
         ("/reason", json!("insufficient_evidence")),
@@ -512,7 +509,7 @@ async fn answer_rejects_invalid_references_and_inconsistent_states_before_mysql(
         let mut upstream = answered();
         upstream["reason"] = Value::Null;
         *upstream.pointer_mut(pointer).unwrap() = value;
-        let result = reject_upstream_answer(upstream).await;
+        let result = reject_upstream_answer(pool.clone(), upstream).await;
         assert_eq!(result, invalid_answer(), "{pointer}");
     }
 }
@@ -540,8 +537,8 @@ async fn answer_does_not_return_partial_evidence_when_a_cited_document_is_missin
     assert_eq!(result, invalid_answer());
 }
 
-#[tokio::test]
-async fn answer_only_accepts_an_object_with_one_nonblank_question() {
+#[sqlx::test]
+async fn answer_only_accepts_an_object_with_one_nonblank_question(pool: MySqlPool) {
     let python = MockServer::start().await;
     for body in [
         r#"{}"#,
@@ -554,7 +551,7 @@ async fn answer_only_accepts_an_object_with_one_nonblank_question() {
         r#"["What did the trial measure?"]"#,
     ] {
         let result = post_json_text(
-            answer_without_db(&python.uri()).await,
+            state(pool.clone(), Path::new("."), &python.uri()),
             "/api/answer",
             body,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -565,8 +562,8 @@ async fn answer_only_accepts_an_object_with_one_nonblank_question() {
     assert!(python.received_requests().await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn answer_translates_upstream_failures_without_detail_or_abstention() {
+#[sqlx::test]
+async fn answer_translates_upstream_failures_without_detail_or_abstention(pool: MySqlPool) {
     for (status, public_status, expected) in [
         (
             422,
@@ -590,7 +587,11 @@ async fn answer_translates_upstream_failures_without_detail_or_abstention() {
         )
         .await;
         assert_eq!(
-            ask(answer_without_db(&python.uri()).await, public_status).await,
+            ask(
+                state(pool.clone(), Path::new("."), &python.uri()),
+                public_status
+            )
+            .await,
             expected
         );
     }
@@ -600,7 +601,7 @@ async fn answer_translates_upstream_failures_without_detail_or_abstention() {
     drop(listener);
     assert_eq!(
         ask(
-            answer_without_db(&format!("http://{addr}")).await,
+            state(pool.clone(), Path::new("."), &format!("http://{addr}")),
             StatusCode::BAD_GATEWAY
         )
         .await,
@@ -608,8 +609,8 @@ async fn answer_translates_upstream_failures_without_detail_or_abstention() {
     );
 }
 
-#[tokio::test]
-async fn answer_translates_upstream_timeout() {
+#[sqlx::test]
+async fn answer_translates_upstream_timeout(pool: MySqlPool) {
     let python = MockServer::start().await;
     mock_answer(
         &python,
@@ -618,10 +619,290 @@ async fn answer_translates_upstream_timeout() {
             .set_delay(Duration::from_secs(3)),
     )
     .await;
-    let mut state = answer_without_db(&python.uri()).await;
+    let mut state = state(pool.clone(), Path::new("."), &python.uri());
     state.python = PythonClient::with_timeout(&python.uri(), Duration::from_millis(400)).unwrap();
     assert_eq!(
         ask(state, StatusCode::GATEWAY_TIMEOUT).await,
         error_body("ai_timeout", "The AI service took too long to respond.")
     );
+}
+
+const CREDENTIALS: &str = r#"{"email":"reader@example.org","password":"example phrase"}"#;
+const SESSION_HEADER: &str = "mednexus_session=";
+
+async fn browser_request(
+    api: &axum::Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    json: Option<&str>,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("origin", common::ORIGIN);
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    if json.is_some() {
+        request = request.header(CONTENT_TYPE, "application/json");
+    }
+    api.clone()
+        .oneshot(
+            request
+                .body(Body::from(json.unwrap_or_default().to_owned()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn response_json(response: axum::response::Response) -> Value {
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+}
+
+async fn login(api: &axum::Router, old_cookie: Option<&str>, role: &str) -> String {
+    let res = browser_request(
+        api,
+        Method::POST,
+        "/api/login",
+        old_cookie,
+        Some(CREDENTIALS),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let header = res.headers()["set-cookie"].to_str().unwrap();
+    let cookie = header.split(';').next().unwrap().to_owned();
+    assert!(cookie.starts_with(SESSION_HEADER));
+    for attribute in ["HttpOnly", "SameSite=Lax", "Path=/api", "Max-Age=28800"] {
+        assert!(
+            header.split("; ").any(|item| item == attribute),
+            "missing {attribute}: {header}"
+        );
+    }
+    assert_eq!(
+        response_json(res).await,
+        json!({"email":"reader@example.org","role":role})
+    );
+    cookie
+}
+
+#[sqlx::test]
+async fn registration_login_rotation_rolling_expiry_and_logout(pool: MySqlPool) {
+    let state = state(pool.clone(), Path::new("."), "http://127.0.0.1:1");
+    let api = app(state.clone());
+    for (body, expected) in [
+        (
+            r#"{"email":"reader@example.org","password":"short"}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (CREDENTIALS, StatusCode::CREATED),
+        (CREDENTIALS, StatusCode::CONFLICT),
+    ] {
+        let response = browser_request(&api, Method::POST, "/api/register", None, Some(body)).await;
+        assert_eq!(response.status(), expected);
+        assert!(!response.headers().contains_key("set-cookie"));
+    }
+    let response = browser_request(
+        &api,
+        Method::POST,
+        "/api/login",
+        None,
+        Some(r#"{"email":"reader@example.org","password":"not the password"}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response_json(response).await,
+        error_body("invalid_credentials", "Wrong email or password")
+    );
+
+    let first = login(&api, None, "user").await;
+    let current = login(&api, Some(&first), "user").await;
+    assert_ne!(first, current);
+    let old = browser_request(&api, Method::GET, "/api/me", Some(&first), None).await;
+    assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
+
+    let id = current.strip_prefix(SESSION_HEADER).unwrap();
+    let row: (Value, i64) =
+        sqlx::query_as("SELECT data, expires_at - UNIX_TIMESTAMP() FROM sessions WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let user_id: u64 = sqlx::query_scalar("SELECT id FROM users")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(row.0, json!({"user_id":user_id}));
+    assert!((28790..=28800).contains(&row.1));
+    sqlx::query("UPDATE sessions SET expires_at = UNIX_TIMESTAMP() + 60 WHERE id = ?")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let api = app(state);
+    let me = browser_request(&api, Method::GET, "/api/me", Some(&current), None).await;
+    assert_eq!(me.status(), StatusCode::OK);
+    assert!(
+        me.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=28800")
+    );
+    assert_eq!(
+        response_json(me).await,
+        json!({"email":"reader@example.org","role":"user"})
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT expires_at - UNIX_TIMESTAMP() FROM sessions WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!((28790..=28800).contains(&remaining));
+
+    let logout = browser_request(&api, Method::POST, "/api/logout", Some(&current), None).await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert!(
+        logout.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+    assert_eq!(
+        browser_request(&api, Method::GET, "/api/me", Some(&current), None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn private_routes_reject_requests_without_a_session() {
+    let api = app(state(
+        unreachable_pool(),
+        Path::new("."),
+        "http://127.0.0.1:1",
+    ));
+    for (method, path) in [
+        (Method::GET, "/api/me"),
+        (Method::POST, "/api/logout"),
+        (Method::POST, "/api/search"),
+        (Method::POST, "/api/answer"),
+        (Method::POST, "/api/documents/pdf"),
+        (
+            Method::GET,
+            "/api/documents/0b7e0000-0000-4000-8000-000000000000/summary",
+        ),
+        (Method::POST, "/api/imports/pubmed"),
+        (Method::GET, "/api/imports/42"),
+        (Method::POST, "/api/imports/42/retry"),
+    ] {
+        let response = browser_request(&api, method, path, None, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(
+            response_json(response).await,
+            error_body("unauthorized", "Sign in required.")
+        );
+    }
+}
+
+#[sqlx::test]
+async fn demotion_and_expiry_take_effect_with_the_same_cookie(pool: MySqlPool) {
+    use backend::identity::{Credentials, seed_admin};
+    seed_admin(
+        &pool,
+        Some(serde_json::from_str::<Credentials>(CREDENTIALS).unwrap()),
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO ingest_jobs (id, kind, params) VALUES (42, 'pubmed', JSON_OBJECT())")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let api = app(state(pool.clone(), Path::new("."), "http://127.0.0.1:1"));
+    let cookie = login(&api, None, "admin").await;
+    assert_eq!(
+        browser_request(&api, Method::GET, "/api/imports/42", Some(&cookie), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    sqlx::query("UPDATE users SET role = 'user'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let me = browser_request(&api, Method::GET, "/api/me", Some(&cookie), None).await;
+    assert_eq!(response_json(me).await["role"], "user");
+    for (method, path) in [
+        (Method::POST, "/api/imports/pubmed"),
+        (Method::GET, "/api/imports/42"),
+        (Method::POST, "/api/imports/42/retry"),
+    ] {
+        let response = browser_request(&api, method, path, Some(&cookie), None).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(
+            response_json(response).await,
+            error_body("forbidden", "Admin role required.")
+        );
+    }
+
+    sqlx::query("UPDATE sessions SET expires_at = UNIX_TIMESTAMP() - 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let expired = browser_request(&api, Method::GET, "/api/me", Some(&cookie), None).await;
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        expired.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+}
+
+#[sqlx::test]
+async fn csrf_rejects_cross_origin_and_missing_origin_even_with_a_valid_session(pool: MySqlPool) {
+    let api = app(state(pool.clone(), Path::new("."), "http://127.0.0.1:1"));
+    let response =
+        browser_request(&api, Method::POST, "/api/register", None, Some(CREDENTIALS)).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let cookie = login(&api, None, "user").await;
+    for (path, origin, mime) in [
+        ("/api/register", None, "application/json"),
+        ("/api/login", Some("http://other.test"), "application/json"),
+        (
+            "/api/documents/pdf",
+            Some("http://other.test"),
+            "multipart/form-data; boundary=pdf",
+        ),
+        ("/api/logout", None, "text/plain"),
+    ] {
+        let mut request = Request::post(path)
+            .header("cookie", &cookie)
+            .header(CONTENT_TYPE, mime)
+            .header("host", "other.test");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let response = api
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(
+            response_json(response).await,
+            error_body("untrusted_origin", "Untrusted request Origin.")
+        );
+    }
+    let me = browser_request(&api, Method::GET, "/api/me", Some(&cookie), None).await;
+    assert_eq!(me.status(), StatusCode::OK);
 }

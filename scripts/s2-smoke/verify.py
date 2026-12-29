@@ -275,6 +275,7 @@ def unavailable(stack, page):
 
 
 def checks(stack, page):
+    stack.sign_in(page)
     failures = []
 
     def step(label, action):

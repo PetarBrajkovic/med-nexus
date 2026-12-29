@@ -3,16 +3,19 @@ use std::path::PathBuf;
 use axum::{
     Json, Router,
     extract::State,
+    middleware,
     routing::{any, get, post},
 };
 use serde::Serialize;
+use time::Duration;
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
 };
+use tower_sessions::{Expiry, SessionManagerLayer, cookie::SameSite};
 use tracing::Level;
 
-use crate::{AppState, answer, db, error::AppError, imports, pdf_ingest, pdf_upload, search};
+use crate::{AppState, answer, auth, db, error::AppError, imports, pdf_ingest, pdf_upload, search};
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -32,19 +35,41 @@ pub fn app_with_uploads(state: AppState, uploads: PathBuf) -> Router {
         .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
         .on_response(DefaultOnResponse::new().level(Level::INFO));
 
-    let upload = pdf_upload::router(state.pool.clone(), uploads);
+    let sessions = SessionManagerLayer::new(db::sessions::MysqlSessions(state.pool.clone()))
+        .with_name("mednexus_session")
+        .with_path("/api")
+        .with_http_only(true)
+        .with_same_site(SameSite::Lax)
+        .with_secure(
+            state
+                .config
+                .trusted_origins
+                .iter()
+                .all(|origin| origin.starts_with("https://")),
+        )
+        .with_expiry(Expiry::OnInactivity(Duration::hours(8)))
+        .with_always_save(true);
+    let upload = pdf_upload::router(uploads);
     let api = Router::new()
-        .route("/health", get(health))
+        .route("/login", post(auth::login))
+        .route("/logout", post(auth::logout))
+        .route("/me", get(auth::me))
         .route("/search", post(search::search))
         .route("/answer", post(answer::answer))
         .route("/imports/pubmed", post(imports::pubmed))
         .route("/imports/{id}", get(imports::status))
         .route("/imports/{id}/retry", post(imports::retry))
         .route("/documents/{id}/summary", get(pdf_ingest::summary))
-        .fallback(api_not_found);
-    let api = api
-        .with_state(state)
         .merge(upload)
+        .route_layer(sessions)
+        .route("/register", post(auth::register))
+        .route_layer(middleware::from_fn_with_state(
+            state.config.clone(),
+            auth::browser_api,
+        ))
+        .route("/health", get(health))
+        .fallback(api_not_found)
+        .with_state(state)
         .method_not_allowed_fallback(method_not_allowed);
 
     Router::new()

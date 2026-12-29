@@ -14,6 +14,7 @@ pub struct Config {
     pub python_url: String,
     pub bind_address: SocketAddr,
     pub static_dir: PathBuf,
+    pub trusted_origins: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -39,12 +40,53 @@ pub fn load_config(vars: &HashMap<String, String>) -> Result<Config, ConfigError
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_STATIC_DIR));
 
+    let trusted_origins = load_origins(vars, bind_address)?;
+
     Ok(Config {
         database_url,
         python_url,
         bind_address,
         static_dir,
+        trusted_origins,
     })
+}
+
+fn load_origins(
+    vars: &HashMap<String, String>,
+    bind: SocketAddr,
+) -> Result<Vec<String>, ConfigError> {
+    let Some(origins) = vars
+        .get("TRUSTED_ORIGINS")
+        .filter(|value| !value.trim().is_empty())
+    else {
+        let mut origins = vec![format!("http://{bind}")];
+        if bind.ip().is_loopback() {
+            origins.extend([
+                format!("http://localhost:{}", bind.port()),
+                "http://localhost:5173".into(),
+                "http://127.0.0.1:5173".into(),
+            ]);
+        }
+        return Ok(origins);
+    };
+    origins
+        .split(',')
+        .map(|origin| {
+            let origin = origin.trim();
+            let valid = reqwest::Url::parse(origin).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.origin().ascii_serialization() == origin
+            });
+            if valid {
+                Ok(origin.to_owned())
+            } else {
+                Err(ConfigError::Invalid {
+                    key: "TRUSTED_ORIGINS".into(),
+                    reason: "expected comma-separated HTTP(S) origins without paths".into(),
+                })
+            }
+        })
+        .collect()
 }
 
 pub fn load_admin_seed(vars: &HashMap<String, String>) -> Result<Option<Credentials>, ConfigError> {
@@ -162,6 +204,26 @@ mod tests {
         assert!(
             matches!(load_admin_seed(&vars), Err(ConfigError::Missing { key }) if key == "ADMIN_SEED_PASSWORD")
         );
+    }
+
+    #[test]
+    fn local_origins_include_the_vite_proxy_and_can_be_replaced() {
+        let config = load_config(&full_vars()).unwrap();
+        for origin in [
+            "http://127.0.0.1:3000",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ] {
+            assert!(
+                config
+                    .trusted_origins
+                    .iter()
+                    .any(|trusted| trusted == origin)
+            );
+        }
+        let config = load_config(&with("TRUSTED_ORIGINS", "https://demo.example.org")).unwrap();
+        assert_eq!(config.trusted_origins, ["https://demo.example.org"]);
+        assert!(load_config(&with("TRUSTED_ORIGINS", "https://demo.example.org/path")).is_err());
     }
 
     #[test]

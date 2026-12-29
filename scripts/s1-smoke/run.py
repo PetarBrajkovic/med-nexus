@@ -104,6 +104,7 @@ class Stack:
             if not k.upper().startswith(("NCBI_", "QDRANT_", "MYSQL_"))
         }
         self.password = secrets.token_hex(24)
+        self.admin = {"email": "smoke-admin@example.org", "password": secrets.token_hex(24)}
         self.datadir = work / "mysql"
         self.mysql = [
             args.mysql_bin / "mysqld.exe", "--no-defaults", f"--datadir={self.datadir}",
@@ -229,10 +230,22 @@ class Stack:
         self.rust = self.start(
             "Rust", [self.args.backend], DATABASE_URL=f"mysql://s1_smoke:{self.password}@{HOST}:{MYSQL}/smoke",
             BIND_ADDR=f"{HOST}:{RUST}", STATIC_DIR=str(ROOT / "frontend/dist"), PYTHON_URL=AI_BASE,
+            TRUSTED_ORIGINS=BASE,
+            ADMIN_SEED_EMAIL=self.admin["email"], ADMIN_SEED_PASSWORD=self.admin["password"],
         )
         self.ready(self.rust, "Rust", (RUST,), lambda: self.client.get(f"{BASE}/api/health").json()["db"])
         require(self.client.get(f"{BASE}/api/health").json()["ai"], "Rust cannot reach Python")
         return self.rust
+
+    def sign_in(self, page):
+        login = f"{BASE}/api/login"
+        origin = {"Origin": BASE}
+        browser = page.request.post(login, data=self.admin, headers=origin)
+        require(browser.status == 200 and browser.json()["role"] == "admin",
+                "Browser smoke admin login failed")
+        client = self.client.post(login, json=self.admin, headers=origin)
+        require(client.status_code == 200 and client.json()["role"] == "admin",
+                "HTTP smoke admin login failed")
 
 
 def submit(page, pmids, similar):
@@ -375,7 +388,7 @@ def recovery(stack, page, rust, candidates):
         print(f"Browser Retry absent; Check status visible={check.is_visible()}, "
               f"unresolved warning visible={page.get_by_text('No PMID list was saved.', exact=False).is_visible()}")
         started = monotonic()
-        response = stack.client.post(f"{BASE}/api/imports/{job_id}/retry")
+        response = stack.client.post(f"{BASE}/api/imports/{job_id}/retry", headers={"Origin": BASE})
         print(f"Diagnostic Rust Retry POST: HTTP {response.status_code}")
         if response.status_code == 202:
             while monotonic() - started < 90:
@@ -434,6 +447,7 @@ def checks(stack, page, data, python):
 
     page.on("pageerror", page_error)
     rust = stack.start_rust()
+    stack.sign_in(page)
     initial = step("expanded import", import_check)
     if initial:
         def repeat_check():
