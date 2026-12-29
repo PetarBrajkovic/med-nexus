@@ -2,7 +2,8 @@
 
 Base `b40a7fd9f31a07c66934086fa17a7e38eb2f4816`. #76 `b9feb84`, #77
 `da89f7b`, #78 `1365159`. No exclusions. One worker each, one combined review
-scheduled, no corrections or focused recheck yet. #79 remains separate.
+(blocked `0ae55c4` on lost page location), one correction each for #77
+`18dbd65` and #78 `c7185ae`, one focused recheck allocated (7/8 calls). #79 remains separate.
 
 ## Trace and demo
 
@@ -34,7 +35,7 @@ patient data. All users share the library. No OCR.
 - `SQLX_OFFLINE=true`, `cargo fmt --check`, `cargo clippy --all-targets --locked
   -- -D warnings`, `cargo test --locked` (100 passed with SQLx disposable MySQL
   and wiremock), `cargo build --locked` passed.
-- `npm ci`, `npm test` (80 passed), `npm exec -- tsc --noEmit`, `npm run build`
+- `npm ci`, `npm test` (81 passed after correction), `npm exec -- tsc --noEmit`, `npm run build`
   and `git diff --check` passed.
 - Edge, Rust, Python, disposable S1 smoke stores and live MedGemma: upload a
   three-page test PDF without headings, blank page 2, empty browser MIME.
@@ -43,3 +44,8 @@ patient data. All users share the library. No OCR.
   quote. Python `/search` reported page 3; Rust `/api/search` and the search
   UI omitted the page. Temporary stores and smoke listeners removed.
   #79 covers live restart, retry and citation verification.
+- After correction: Rust forwards nullable page to Solid search. Repeat in
+  Edge: upload completed in 3.55 s, persisted summaries matched, both APIs
+  returned page 3, and `/search` showed **Page 3** beside the verbatim quote
+  on the same card. PubMed keeps its section and no page. Rust and frontend
+  checks above reran successfully; Python unchanged. Smoke stores removed.
