@@ -8,6 +8,7 @@ export type Evidence = {
   journal: string | null;
   year: number | null;
   text: string;
+  page?: number | null;
   section: string | null;
   score?: number | null;
 };
@@ -27,6 +28,8 @@ function isEvidence(value: unknown): value is Evidence {
     && nullableText(value.url)
     && nullableText(value.journal)
     && (value.year === null || Number.isInteger(value.year))
+    && (value.page == null
+      || (typeof value.page === "number" && Number.isInteger(value.page) && value.page > 0))
     && nullableText(value.section)
     && (value.score == null || Number.isFinite(value.score));
 }
