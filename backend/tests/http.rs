@@ -245,13 +245,14 @@ async fn search_enriches_ranked_chunks_and_skips_missing_documents(pool: MySqlPo
     let python = MockServer::start().await;
     let request = json!({"query":"metformin", "top_k":8});
     let text = "  Dose: 5 mg\n\nNot 50 mg. ";
+    let pdf_text = "  Follow-up lasted 12 weeks.\n\nNo participants withdrew. ";
     Mock::given(method("POST"))
         .and(path("/search"))
         .and(body_json(&request))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunks":[
             {"document_id":article,"chunk_index":2,"text":text,"section":"Abstract","page":null,"score":0.87},
             {"document_id":Uuid::new_v4(),"chunk_index":0,"text":"missing","section":null,"page":null,"score":0.8},
-            {"document_id":pdf,"chunk_index":0,"text":"Advice","section":null,"page":1,"score":0.7},
+            {"document_id":pdf,"chunk_index":0,"text":pdf_text,"section":null,"page":3,"score":0.7},
             {"document_id":article,"chunk_index":1,"text":"Results","section":"Abstract","page":null,"score":0.6}
         ]})))
         .expect(1).mount(&python).await;
@@ -261,11 +262,11 @@ async fn search_enriches_ranked_chunks_and_skips_missing_documents(pool: MySqlPo
         response,
         json!({"results":[
             {"document_id":article,"title":"Trial","pmid":"123","url":"https://pubmed.ncbi.nlm.nih.gov/123/",
-             "journal":"Journal","year":2020,"text":text,"section":"Abstract","score":0.87},
+             "journal":"Journal","year":2020,"text":text,"section":"Abstract","page":null,"score":0.87},
             {"document_id":pdf,"title":"Guideline","pmid":null,"url":null,
-             "journal":null,"year":null,"text":"Advice","section":null,"score":0.7},
+             "journal":null,"year":null,"text":pdf_text,"section":null,"page":3,"score":0.7},
             {"document_id":article,"title":"Trial","pmid":"123","url":"https://pubmed.ncbi.nlm.nih.gov/123/",
-             "journal":"Journal","year":2020,"text":"Results","section":"Abstract","score":0.6}
+             "journal":"Journal","year":2020,"text":"Results","section":"Abstract","page":null,"score":0.6}
         ]})
     );
 }
