@@ -2,9 +2,9 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::MySqlPool;
 
-#[derive(Serialize)]
+#[derive(Serialize, sqlx::FromRow)]
 pub(crate) struct Job {
-    id: u64,
+    pub id: u64,
     pub kind: String,
     pub status: String,
     pub total: u32,

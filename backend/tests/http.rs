@@ -172,12 +172,12 @@ async fn unknown_api_path_is_404_not_index() {
 }
 
 #[tokio::test]
-async fn pdf_upload_is_not_mounted_in_production() {
+async fn pdf_upload_rejects_non_multipart_at_api_route() {
     let res = send(Method::POST, "/api/documents/pdf").await;
-    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         res.body,
-        r#"{"error":{"code":"not_found","message":"Not found."}}"#
+        r#"{"error":{"code":"bad_request","message":"Invalid request."}}"#
     );
 }
 

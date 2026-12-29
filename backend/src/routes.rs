@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use axum::{
     Json, Router,
     extract::State,
@@ -10,7 +12,7 @@ use tower_http::{
 };
 use tracing::Level;
 
-use crate::{AppState, answer, db, error::AppError, imports, search};
+use crate::{AppState, answer, db, error::AppError, imports, pdf_ingest, pdf_upload, search};
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -20,12 +22,17 @@ struct HealthResponse {
 }
 
 pub fn app(state: AppState) -> Router {
+    app_with_uploads(state, PathBuf::from(pdf_upload::UPLOADS_DIR))
+}
+
+pub fn app_with_uploads(state: AppState, uploads: PathBuf) -> Router {
     let static_dir = state.config.static_dir.clone();
 
     let trace_layer = TraceLayer::new_for_http()
         .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
         .on_response(DefaultOnResponse::new().level(Level::INFO));
 
+    let upload = pdf_upload::router(state.pool.clone(), uploads);
     let api = Router::new()
         .route("/health", get(health))
         .route("/search", post(search::search))
@@ -33,8 +40,12 @@ pub fn app(state: AppState) -> Router {
         .route("/imports/pubmed", post(imports::pubmed))
         .route("/imports/{id}", get(imports::status))
         .route("/imports/{id}/retry", post(imports::retry))
-        .method_not_allowed_fallback(method_not_allowed)
+        .route("/documents/{id}/summary", get(pdf_ingest::summary))
         .fallback(api_not_found);
+    let api = api
+        .with_state(state)
+        .merge(upload)
+        .method_not_allowed_fallback(method_not_allowed);
 
     Router::new()
         .nest("/api", api)
@@ -43,7 +54,6 @@ pub fn app(state: AppState) -> Router {
             ServeDir::new(&static_dir).fallback(ServeFile::new(static_dir.join("index.html"))),
         )
         .layer(trace_layer)
-        .with_state(state)
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {

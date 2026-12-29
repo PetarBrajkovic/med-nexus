@@ -7,6 +7,7 @@ use axum::{
         rejection::{JsonRejection, PathRejection},
     },
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,7 @@ use crate::{
         jobs,
     },
     error::AppError,
+    pdf_ingest,
     python::{
         FetchRequest, IndexDocument, IndexPage, IndexRequest, IndexResult, PubmedDocument,
         ResolveRequest,
@@ -36,12 +38,15 @@ const BATCH_SIZE: usize = 200;
 pub(crate) async fn status(
     State(state): State<AppState>,
     path: Result<Path<u64>, PathRejection>,
-) -> Result<Json<jobs::Job>, AppError> {
+) -> Result<Response, AppError> {
     let Path(id) = path.map_err(|error| AppError::BadRequest(error.to_string()))?;
+    if let Some(job) = pdf_ingest::status(&state, id).await? {
+        return Ok(Json(job).into_response());
+    }
     let job = jobs::find(&state.pool, id)
         .await?
         .ok_or(AppError::NotFound)?;
-    Ok(Json(job))
+    Ok(Json(job).into_response())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -91,8 +96,11 @@ pub(crate) async fn pubmed(
 pub(crate) async fn retry(
     State(state): State<AppState>,
     path: Result<Path<u64>, PathRejection>,
-) -> Result<(StatusCode, Json<Accepted>), AppError> {
+) -> Result<Response, AppError> {
     let Path(job_id) = path.map_err(|error| AppError::BadRequest(error.to_string()))?;
+    if let Some(accepted) = pdf_ingest::retry(&state, job_id).await? {
+        return Ok((StatusCode::ACCEPTED, Json(accepted)).into_response());
+    }
     if !jobs::reopen_pubmed(&state.pool, job_id).await? {
         let job = jobs::find(&state.pool, job_id)
             .await?
@@ -106,7 +114,7 @@ pub(crate) async fn retry(
         return Err(AppError::JobRunning);
     }
     launch(state.pool.clone(), job_id, retry_documents(state, job_id));
-    Ok((StatusCode::ACCEPTED, Json(Accepted { job_id })))
+    Ok((StatusCode::ACCEPTED, Json(Accepted { job_id })).into_response())
 }
 
 fn launch(
