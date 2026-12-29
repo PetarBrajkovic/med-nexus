@@ -16,6 +16,8 @@ const passage = {
   score: 0,
 };
 
+const pdfQuote = "  First line on the third page.\n\nThe original quote has  spaces.";
+
 beforeEach(() => {
   vi.stubGlobal("fetch", request.mockReset());
   vi.spyOn(window, "scrollTo").mockImplementation(() => {});
@@ -57,11 +59,11 @@ it("opens /search directly, sends the public JSON request, and renders chunks in
   expect(request).toHaveBeenCalledTimes(1);
 
   respond(Response.json({ results: [
-    passage,
+    { ...passage, page: null },
     { ...passage, text: "Another chunk from the same article.", section: "Methods", score: 0.9 },
     {
       ...passage, title: "Test PDF", pmid: null, url: null, journal: null, year: null,
-      section: null, text: "A chunk without publication metadata.", score: undefined,
+      page: 3, section: null, text: pdfQuote, score: undefined,
     },
   ] }));
   const list = await screen.findByRole("list");
@@ -77,7 +79,10 @@ it("opens /search directly, sends the public JSON request, and renders chunks in
   expect(within(first).getByText("Section: Abstract")).toBeTruthy();
   expect(within(first).getByText("Score: 0")).toBeTruthy();
   expect(within(third).getByRole("heading", { name: "Test PDF" })).toBeTruthy();
-  expect(within(third).getByText("A chunk without publication metadata.")).toBeTruthy();
+  expect(within(first).queryByText(/^Page /)).toBeNull();
+  expect(within(second).queryByText(/^Page /)).toBeNull();
+  expect(within(third).getByText("Page 3")).toBeTruthy();
+  expect(third.querySelector("blockquote")?.textContent).toBe(pdfQuote);
   expect(within(third).queryByRole("link")).toBeNull();
   expect(within(third).queryByText(/Section:|Score:/)).toBeNull();
   expect(screen.getByText(/clinical judgment, not diagnosis/)).toBeTruthy();
@@ -160,6 +165,7 @@ it.each([
   ["network failure", () => Promise.reject(new TypeError("Connection failed"))],
   ["non-JSON HTTP error", () => new Response("Bad gateway", { status: 502 })],
   ["malformed evidence", () => Response.json({ results: [passage, { text: "Unverified" }] })],
+  ["a zero-based page", () => Response.json({ results: [{ ...passage, page: 0 }] })],
 ] as const)("shows a fallback error without evidence on %s", async (_name, reply) => {
   request.mockImplementationOnce(reply);
   render(() => <App />);
