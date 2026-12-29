@@ -298,18 +298,34 @@ used exactly as provided and stored only as salted Argon2id hashes. Invalid logi
 credentials return the same message: `Wrong email or password`.
 
 To bootstrap the first admin, set both `ADMIN_SEED_EMAIL` and
-`ADMIN_SEED_PASSWORD` in the backend's private `.env` before startup. The same
-email and password rules apply. Quote the `.env` password value if it includes
-leading or trailing spaces. The seed runs after migrations and before serving;
-with both values unset or empty it does nothing. If the address already belongs
-to a normal user, startup fails without modifying that user; choose an unused
-address. Once seeding succeeds (or an admin already exists at the configured
-seed attempt), later starts do not create another admin, reset credentials or
-restore a demoted role. Remove both seed values from `.env` after setup. Setting
-only one is a startup configuration error.
+`ADMIN_SEED_PASSWORD` before startup. The same email and password rules apply.
+In the backend's private `.env`, use literal single quotes around the password:
 
-For a local verification without starting the app, run
+```dotenv
+ADMIN_SEED_EMAIL=读者@example.org
+ADMIN_SEED_PASSWORD='  example $WORD phrase  '
+```
+
+This synthetic password includes two spaces at each end and the literal
+`$WORD`. `dotenvy` can expand dollar references in unquoted or double-quoted
+values; use single quotes to preserve both dollar references and spaces.
+Alternatively, supply both variables directly in the backend process environment
+(for example, through a service manager), especially if the password contains a
+single quote. Pass the exact value without adding quote characters or letting
+shell syntax expand it. Process environment variables take precedence over `.env`.
+
+The seed runs after migrations and before serving; with both values unset or
+empty it does nothing. If the address already belongs to a normal user, startup
+fails without modifying that user; choose an unused address. Once seeding
+succeeds (or an admin already exists at the configured seed attempt), later starts
+do not create another admin, reset credentials or restore a demoted role. Remove
+both seed variables from whichever source you used after setup. Setting only one
+is a startup configuration error.
+
+To verify locally, run
 `SQLX_OFFLINE=true cargo test --test identity` with a disposable MySQL test
 configuration. The upgrade test starts from the S3 migrations. The restart test
-runs the backend against a throwaway database and keeps its HTTP port occupied
-so it cannot serve requests.
+starts the backend with a literal password from `.env` and a Unicode email,
+verifies the credentials through Rust authentication, and then restarts with
+changed process environment values. It keeps the HTTP port occupied so the
+backend cannot serve requests.
