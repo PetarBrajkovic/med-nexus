@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::{
     Json,
@@ -8,16 +8,47 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
-use tower_sessions::Session;
+use time::{Duration, OffsetDateTime};
+use tower_sessions::{
+    Expiry, Session, SessionManagerLayer,
+    cookie::{Cookie, SameSite},
+    session::Id,
+};
 
 use crate::{
     AppState,
-    config::Config,
+    db::sessions::MysqlSessions,
     error::AppError,
     identity::{self, Credentials, Role, User},
 };
 
 const USER_ID: &str = "user_id";
+const SESSION_NAME: &str = "mednexus_session";
+const SESSION_PATH: &str = "/api";
+const SESSION_SAME_SITE: SameSite = SameSite::Lax;
+const SESSION_IDLE: Duration = Duration::hours(8);
+
+#[derive(Clone, Default)]
+struct ValidatedSession(Arc<OnceLock<Id>>);
+
+fn secure_cookie(state: &AppState) -> bool {
+    state
+        .config
+        .trusted_origins
+        .iter()
+        .all(|origin| origin.starts_with("https://"))
+}
+
+pub(crate) fn session_layer(state: &AppState) -> SessionManagerLayer<MysqlSessions> {
+    SessionManagerLayer::new(MysqlSessions(state.pool.clone()))
+        .with_name(SESSION_NAME)
+        .with_path(SESSION_PATH)
+        .with_http_only(true)
+        .with_same_site(SESSION_SAME_SITE)
+        .with_secure(secure_cookie(state))
+        .with_expiry(Expiry::OnInactivity(SESSION_IDLE))
+        .with_always_save(true)
+}
 
 pub(crate) struct SignedIn(pub User);
 
@@ -35,6 +66,11 @@ impl FromRequestParts<AppState> for SignedIn {
         let user = identity::find_user(&state.pool, id)
             .await?
             .ok_or(AppError::Unauthorized)?;
+        if let Some(validated) = parts.extensions.get::<ValidatedSession>()
+            && let Some(id) = session.id()
+        {
+            let _ = validated.0.set(id);
+        }
         Ok(Self(user))
     }
 }
@@ -123,8 +159,8 @@ pub(crate) async fn me(SignedIn(user): SignedIn) -> Json<Profile> {
 }
 
 pub(crate) async fn browser_api(
-    State(config): State<Arc<Config>>,
-    request: Request,
+    State(state): State<AppState>,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, AppError> {
     if matches!(
@@ -133,7 +169,8 @@ pub(crate) async fn browser_api(
     ) {
         let mut origins = request.headers().get_all(header::ORIGIN).iter();
         let trusted = origins.next().is_some_and(|origin| {
-            config
+            state
+                .config
                 .trusted_origins
                 .iter()
                 .any(|trusted| origin == trusted.as_str())
@@ -142,14 +179,43 @@ pub(crate) async fn browser_api(
             return Err(AppError::UntrustedOrigin);
         }
     }
+    let validated = ValidatedSession::default();
+    request.extensions_mut().insert(validated.clone());
     let mut response = next.run(request).await;
     if response.status() == StatusCode::INTERNAL_SERVER_ERROR
         && !response.headers().contains_key(header::CONTENT_TYPE)
     {
         response = AppError::Internal.into_response();
     }
+    if response.status().is_server_error()
+        && let Some(&id) = validated.0.get()
+    {
+        refresh_after_server_error(&state, id, &mut response).await;
+    }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
+}
+
+async fn refresh_after_server_error(state: &AppState, id: Id, response: &mut Response) {
+    let store = MysqlSessions(state.pool.clone());
+    let deadline = OffsetDateTime::now_utc() + SESSION_IDLE;
+    match store.refresh_expiry(id, deadline).await {
+        Ok(true) => {
+            let cookie = Cookie::build((SESSION_NAME, id.to_string()))
+                .path(SESSION_PATH)
+                .http_only(true)
+                .same_site(SESSION_SAME_SITE)
+                .secure(secure_cookie(state))
+                .max_age(SESSION_IDLE)
+                .build();
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                HeaderValue::from_str(&cookie.to_string()).expect("valid session cookie"),
+            );
+        }
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "session expiry refresh failed"),
+    }
 }

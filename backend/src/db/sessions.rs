@@ -9,6 +9,24 @@ use tower_sessions::{
 #[derive(Clone, Debug)]
 pub(crate) struct MysqlSessions(pub MySqlPool);
 
+impl MysqlSessions {
+    pub(crate) async fn refresh_expiry(
+        &self,
+        id: Id,
+        deadline: OffsetDateTime,
+    ) -> sqlx::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE sessions SET expires_at = GREATEST(expires_at, ?)
+             WHERE id = ? AND expires_at > UNIX_TIMESTAMP()",
+        )
+        .bind(deadline.unix_timestamp())
+        .bind(id.to_string())
+        .execute(&self.0)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+}
+
 #[async_trait::async_trait]
 impl SessionStore for MysqlSessions {
     async fn create(&self, record: &mut Record) -> Result<()> {

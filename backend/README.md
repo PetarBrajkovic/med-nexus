@@ -315,7 +315,9 @@ origins so the cookie is also marked `Secure`.
 
 The cookie is `HttpOnly` and `SameSite=Lax`. Login rotates its opaque ID. Session
 activity on protected API routes refreshes the eight-hour idle timeout in MySQL
-and in the cookie on non-server-error responses. A CLI client must supply
+and in the cookie, even if the request returns a server error. If MySQL cannot
+refresh the session, the server error is returned unchanged and the cookie is not
+renewed. Expired or revoked sessions are not revived. A CLI client must supply
 `Origin` on mutations and use a cookie jar for login and subsequent requests. For example:
 
 ```sh
