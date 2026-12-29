@@ -6,6 +6,7 @@ export type AccountFormProps = {
   onSubmit: (credentials: AccountCredentials) => Promise<void>;
 };
 
+const maxEmailLength = 254;
 const minPasswordLength = 12;
 const maxPasswordLength = 128;
 const passwordGuidance = `Use ${minPasswordLength}–${maxPasswordLength} characters.`;
@@ -80,8 +81,15 @@ function AccountForm(props: AccountFormProps & { mode: keyof typeof copy }) {
 
     const email = emailInput.value;
     const password = passwordInput.value;
-    if (!email) return invalidField("email", "Enter your email address.");
-    if (emailInput.validity.typeMismatch) return invalidField("email", "Enter a valid email address.");
+    const emailForValidation = email.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "").toLowerCase();
+    if (!emailForValidation) return invalidField("email", "Enter your email address.");
+    if (
+      Array.from(emailForValidation).length > maxEmailLength ||
+      /[\p{White_Space}\p{Cc}]/u.test(emailForValidation) ||
+      !/^[^@]+@[^@]+$/u.test(emailForValidation)
+    ) {
+      return invalidField("email", "Enter a valid email address.");
+    }
     if (!password) return invalidField("password", "Enter your password.");
     if (isRegistration) {
       const length = Array.from(password).length;
@@ -108,7 +116,7 @@ function AccountForm(props: AccountFormProps & { mode: keyof typeof copy }) {
     <form class="account-form" aria-label={text.action} method="post" novalidate onSubmit={submit}>
       <div class="account-field">
         <label for={emailId}>Email</label>
-        <input id={emailId} ref={emailInput} type="email" autocomplete="username" required
+        <input id={emailId} ref={emailInput} type="text" inputmode="email" autocomplete="username" required
           readonly={pending()} onInput={clearFeedback} aria-invalid={invalid("email") ? "true" : undefined}
           aria-describedby={invalid("email") ? errorId : undefined} />
       </div>

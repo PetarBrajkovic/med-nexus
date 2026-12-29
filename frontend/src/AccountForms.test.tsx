@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { LoginForm, RegisterForm, type AccountFormProps } from "./AccountForms";
 
 const address = "Reader@Example.org";
+const unicodeAddress = "读者@example.org";
 const examplePassword = "  café🙂 phrase  ";
 const registrationGuidance = "Use 12–128 characters.";
 
@@ -49,7 +50,8 @@ it.each([
   ["register", "new-password"],
 ] as const)("exposes labeled, required %s fields and a native submit button, with no role field", (mode, autocomplete) => {
   const { form, email, password, button } = setup(mode);
-  expect(email.type).toBe("email");
+  expect(email.type).toBe("text");
+  expect(email.inputMode).toBe("email");
   expect(email.autocomplete).toBe("username");
   expect(password.type).toBe("password");
   expect(password.autocomplete).toBe(autocomplete);
@@ -62,12 +64,17 @@ it.each([
   }
 });
 
-it.each(["login", "register"] as const)("accepts the native %s submit path used by Enter from a field without serializing credentials", async mode => {
+it.each([
+  ["login", "ASCII", address],
+  ["register", "ASCII", address],
+  ["login", "seeded Unicode", unicodeAddress],
+  ["register", "seeded Unicode", unicodeAddress],
+] as const)("accepts the native %s submit path used by Enter for a %s address without serializing credentials", async (mode, _, value) => {
   const { form, email, password, button, onSubmit } = setup(mode);
   const url = location.href;
   const cookie = document.cookie;
   const store = vi.spyOn(Storage.prototype, "setItem");
-  input(email, address);
+  input(email, value);
   input(password, examplePassword);
   password.focus();
   expect(document.activeElement).toBe(password);
@@ -81,13 +88,13 @@ it.each(["login", "register"] as const)("accepts the native %s submit path used 
 
   expect(submit).toHaveBeenCalledOnce();
   expect(submit.mock.results[0].value.defaultPrevented).toBe(true);
-  expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ email: address, password: examplePassword });
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ email: value, password: examplePassword });
   expect(location.href).toBe(url);
   expect(document.cookie).toBe(cookie);
   expect(localStorage.length).toBe(0);
   expect(sessionStorage.length).toBe(0);
   expect(store).not.toHaveBeenCalled();
-  expect(form.textContent).not.toContain(address);
+  expect(form.textContent).not.toContain(value);
   expect(form.textContent).not.toContain(examplePassword);
   expect(email.value).toBe("");
   expect(password.value).toBe("");
@@ -119,6 +126,38 @@ it.each(["login", "register"] as const)("validates missing and malformed fields 
   expect(password.getAttribute("aria-invalid")).toBe("true");
   expect(password.getAttribute("aria-describedby")?.split(" ")).toContain(screen.getByRole("alert").id);
   expect(onSubmit).not.toHaveBeenCalled();
+});
+
+it.each(["login", "register"] as const)("rejects malformed addresses in %s", mode => {
+  const { email, password, button, onSubmit } = setup(mode);
+  input(password, examplePassword);
+  for (const value of [
+    "reader@@example.org",
+    "@example.org",
+    "reader@",
+    "read er@example.org",
+    "reader@exam\u0085ple.org",
+    "reader\u007f@example.org",
+    `${"🙂".repeat(241)}İ@EXAMPLE.ORG`,
+  ]) {
+    input(email, value);
+    fireEvent.click(button);
+    flush();
+    expect(alertText(), `email ${JSON.stringify(value)}`).toBe("Enter a valid email address.");
+    expect(document.activeElement).toBe(email);
+    expect(onSubmit).not.toHaveBeenCalled();
+  }
+});
+
+it.each(["login", "register"] as const)("accepts a 254-code-point normalized email in %s but submits the original", async mode => {
+  const { email, password, button, onSubmit } = setup(mode);
+  const value = ` \u0085${"🙂".repeat(240)}İ@EXAMPLE.ORG\u00a0 `;
+  input(email, value);
+  input(password, examplePassword);
+  fireEvent.click(button);
+  await settle();
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ email: value, password: examplePassword });
+  expect(alertText()).toBe("");
 });
 
 it.each([11, 129])("rejects %i Unicode code points for registration", length => {
