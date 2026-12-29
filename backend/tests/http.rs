@@ -327,12 +327,39 @@ async fn search_returns_browser_error_without_python_detail(pool: MySqlPool) {
         .expect(1)
         .mount(&python)
         .await;
-    let request = json!({"query":"trial","top_k":8});
-    let response = search(pool.clone(), &python, request, StatusCode::BAD_GATEWAY).await;
+    let api = app(state(pool.clone(), Path::new("."), &python.uri()));
+    let registered =
+        browser_request(&api, Method::POST, "/api/register", None, Some(CREDENTIALS)).await;
+    assert_eq!(registered.status(), StatusCode::CREATED);
+    let cookie = login(&api, None, "user").await;
+    let id = cookie.strip_prefix(SESSION_HEADER).unwrap();
+    sqlx::query("UPDATE sessions SET expires_at = UNIX_TIMESTAMP() + 60 WHERE id = ?")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let response = browser_request(
+        &api,
+        Method::POST,
+        "/api/search",
+        Some(&cookie),
+        Some(r#"{"query":"trial","top_k":8}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(session_cookie(&response), cookie);
     assert_eq!(
-        response,
+        response_json(response).await,
         json!({"error":{"code":"ai_failure","message":"The AI service could not complete the request."}})
     );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT expires_at - UNIX_TIMESTAMP() FROM sessions WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!((28790..=28800).contains(&remaining));
 }
 
 const QUESTION: &str = "What did the trial measure?";
@@ -672,8 +699,17 @@ async fn login(api: &axum::Router, old_cookie: Option<&str>, role: &str) -> Stri
     )
     .await;
     assert_eq!(res.status(), StatusCode::OK);
-    let header = res.headers()["set-cookie"].to_str().unwrap();
-    let cookie = header.split(';').next().unwrap().to_owned();
+    let cookie = session_cookie(&res).to_owned();
+    assert_eq!(
+        response_json(res).await,
+        json!({"email":"reader@example.org","role":role})
+    );
+    cookie
+}
+
+fn session_cookie(response: &axum::response::Response) -> &str {
+    let header = response.headers()["set-cookie"].to_str().unwrap();
+    let cookie = header.split(';').next().unwrap();
     assert!(cookie.starts_with(SESSION_HEADER));
     for attribute in ["HttpOnly", "SameSite=Lax", "Path=/api", "Max-Age=28800"] {
         assert!(
@@ -681,10 +717,6 @@ async fn login(api: &axum::Router, old_cookie: Option<&str>, role: &str) -> Stri
             "missing {attribute}: {header}"
         );
     }
-    assert_eq!(
-        response_json(res).await,
-        json!({"email":"reader@example.org","role":role})
-    );
     cookie
 }
 

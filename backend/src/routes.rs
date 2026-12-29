@@ -7,12 +7,10 @@ use axum::{
     routing::{any, get, post},
 };
 use serde::Serialize;
-use time::Duration;
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
 };
-use tower_sessions::{Expiry, SessionManagerLayer, cookie::SameSite};
 use tracing::Level;
 
 use crate::{AppState, answer, auth, db, error::AppError, imports, pdf_ingest, pdf_upload, search};
@@ -35,20 +33,6 @@ pub fn app_with_uploads(state: AppState, uploads: PathBuf) -> Router {
         .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
         .on_response(DefaultOnResponse::new().level(Level::INFO));
 
-    let sessions = SessionManagerLayer::new(db::sessions::MysqlSessions(state.pool.clone()))
-        .with_name("mednexus_session")
-        .with_path("/api")
-        .with_http_only(true)
-        .with_same_site(SameSite::Lax)
-        .with_secure(
-            state
-                .config
-                .trusted_origins
-                .iter()
-                .all(|origin| origin.starts_with("https://")),
-        )
-        .with_expiry(Expiry::OnInactivity(Duration::hours(8)))
-        .with_always_save(true);
     let upload = pdf_upload::router(uploads);
     let api = Router::new()
         .route("/login", post(auth::login))
@@ -61,10 +45,10 @@ pub fn app_with_uploads(state: AppState, uploads: PathBuf) -> Router {
         .route("/imports/{id}/retry", post(imports::retry))
         .route("/documents/{id}/summary", get(pdf_ingest::summary))
         .merge(upload)
-        .route_layer(sessions)
+        .route_layer(auth::session_layer(&state))
         .route("/register", post(auth::register))
         .route_layer(middleware::from_fn_with_state(
-            state.config.clone(),
+            state.clone(),
             auth::browser_api,
         ))
         .route("/health", get(health))
