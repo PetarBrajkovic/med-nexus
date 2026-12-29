@@ -107,6 +107,107 @@ Timings are from browser submit to HTTP response, except where noted.
 The run exited `1` for source rendering only. All disposable processes and
 stores were removed; the normal Ollama listener was untouched.
 
+## S3 browser smoke: PDF provenance and restart recovery
+
+Run [#79](https://github.com/PetarBrajkovic/med-nexus/issues/79) in Windows Git
+Bash with the S2 prerequisites above, including the privately configured Windows
+User `NCBI_EMAIL` and a cached `medgemma2:e4b-q4_K_M`. This run generates its own
+PDFs; no external PDF, patient data, or PQA-L download is needed. Leave ports
+`13306`, `16633`, `16634`, `18106`, `13106` and `21434` free. Do not stop your
+usual services or point the runner at existing MySQL or Qdrant stores.
+
+```bash
+(
+  set -euo pipefail
+  scratch=$(mktemp -d)
+  printf 'S3 setup scratch: %s\n' "$scratch"
+  rust_target=$(cygpath -am "$scratch/rust-target")
+  (cd frontend && npm ci && npm test && npm run build)
+  (cd backend && SQLX_OFFLINE=true cargo build --locked --target-dir "$rust_target")
+  py -3.14 -m venv "$scratch/venv"
+  pyexe="$scratch/venv/Scripts/python.exe"
+  "$pyexe" -m pip install --only-binary=:all: -r ai-service/requirements.txt \
+    playwright==1.66.1 PyMySQL==1.2.4 pywin32==312 psutil==7.2.2
+  "$pyexe" -m pip check
+
+  gh release download v1.20.0 -R qdrant/qdrant \
+    -p qdrant-x86_64-pc-windows-msvc.zip -D "$scratch"
+  unzip -q "$scratch/qdrant-x86_64-pc-windows-msvc.zip" -d "$scratch"
+  "$pyexe" -u scripts/s3-smoke/test_verify.py -v
+  "$pyexe" -u scripts/s3-smoke/verify.py --headed \
+    --mysql-bin 'C:/Program Files/MySQL/MySQL Server 8.4/bin' \
+    --qdrant "$(cygpath -am "$scratch/qdrant.exe")" \
+    --backend "$rust_target/debug/backend.exe" \
+    --ollama "$(cygpath -am "$LOCALAPPDATA/Programs/Ollama/ollama.exe")" \
+    --model-cache "$(cygpath -am "$HOME/.ollama/models")"
+)
+```
+
+**What to watch in Edge:**
+
+1. **PDF upload** submits an original, fictional survey: three physical pages,
+   selectable English text on pages 1 and 3, and a blank page 2. After Qdrant
+   has both original chunks and Rust still reports the job as running, the
+   runner stops only its Rust process. In the same tab, expect **PDF processing
+   was interrupted** (if a poll failed, the runner clicks **Check status**).
+2. **Retry PDF processing** must reuse the same job and document UUID. Both
+   Qdrant inventories must contain exactly two points, with the same chunk
+   identities and original page text. The document summary and the **Page 1**
+   and **Page 3** summaries must match MySQL. The runner restarts Rust again
+   after completion and reads the same summaries through Rust and MySQL.
+3. **Evidence search** and **Ask a question** use “How many blue trail markers
+   did the fictional Cedar Trail survey record?” Search must show the verbatim
+   third-page text on a **Page 3** card. In the answer, the runner clicks an
+   inline citation and checks that focus lands on the evidence for that exact
+   source chunk, with **Page: 3** and the original quote, not a summary. This
+   checks provenance, not navigation into a PDF viewer.
+4. An actual image-only PDF is accepted for background processing (`202`),
+   then fails as non-retryable `pdf_unreadable`, with no new points or summaries.
+   Finally, PubMed imports PMID `21645374` while only disposable Ollama is
+   stopped. The abstract indexes with no document or section summaries; the
+   PubMed worker calls indexing, not summarization. Ollama is restored and
+   its model readiness rechecked before teardown.
+
+The runner reuses the S1/S2 isolation: owned loopback processes and a fresh
+MySQL schema, Qdrant store, copied model and uploads directory under its private
+temporary workspace. No browser routes or upstream responses are mocked. Use
+sanitized output; do not print environment values or enable raw traces. Exit
+zero means every check and teardown passed. Only owned process jobs are drained;
+then the runner removes the temporary stores, including its uploaded PDFs.
+Follow the [S1 cleanup guidance](docs/s1-smoke.md#isolation-and-cleanup) if a
+workspace is retained. Delete the printed setup scratch separately once the
+run has exited. Do not evict a listener to free a port.
+
+**Limits.** The smoke covers interruption after indexing, not every possible
+crash point. Missing that brief real-service window fails the smoke; it does
+not demonstrate broken recovery. The extractor requires a supported, unlocked
+PDF with a text layer (20 MiB upload limit). Page numbers are physical,
+one-based PDF pages, not printed labels. Blank pages retain their place but
+are not indexed or summarized. Section detection is best effort; this fixture
+uses page summaries. Complex reading order, tables, equations, and embedded
+fonts were not tested here; do not assume extracted text reproduces their
+visual layout. OCR is out of scope. Timings are a single local smoke run,
+not a throughput or summary-quality benchmark; long documents may hit the
+15-minute summarization deadline.
+
+### Recorded live run for #79
+
+Headed Edge 159.0.4402.78; Ollama 0.40.16, model digest `9f2540124fb2`.
+Job times include browser polling; search and answer times end at the HTTP response.
+
+| Check | Result |
+| --- | --- |
+| Upload and interruption | `202` in 0.03 s; stopped Rust at 0.46 s with both points present; same job showed `interrupted` in Edge at 3.47 s |
+| Retry and persistence | `202` in 0.02 s; completed in 3.08 s; Qdrant stayed at 2 points; all 3 generated summaries matched MySQL and survived a second Rust restart |
+| Search and citation | Search `200` in 1.30 s; answer `200` in 1.01 s; inline `[1]` focused original chunk 1, physical page 3 |
+| Image-only PDF | `pdf_unreadable` after 3.40 s; no retry, new points, or summaries |
+| PubMed control | 1 abstract indexed in 3.42 s with Ollama stopped, 2 abstract points, no summaries; disposable Ollama ready again in 2.00 s |
+| Cleanup | Exit `0`; owned process jobs drained and disposable stores removed; no smoke listeners remained |
+
+Four smoke unit tests and 81 frontend tests passed; the frontend and Rust
+builds and Python dependency check passed. No product defect reproduced in
+these cases.
+
 ## Roadmap
 
 | Checkpoint | Status |
