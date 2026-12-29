@@ -1,8 +1,11 @@
+from unittest.mock import Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import models
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app.chunking import CHUNK_OVERLAP, CHUNK_SIZE
 from app.embeddings import get_models
@@ -76,21 +79,80 @@ def test_restart_preserves_other_document_and_retry_replaces_long_text(collectio
     assert sorted(p.payload["text"] for p in points) == ["Replacement", "Unrelated evidence"]
 
 
+def test_delete_rejects_malformed_id_without_accessing_store(monkeypatch):
+    with TestClient(app) as client:
+        store = app.state.store
+        ensure_collection = Mock()
+        delete = Mock()
+        monkeypatch.setattr(store, "ensure_collection", ensure_collection)
+        monkeypatch.setattr(store, "delete", delete)
+        response = client.delete("/documents/not-a-uuid")
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["path", "document_id"]
+    ensure_collection.assert_not_called()
+    delete.assert_not_called()
+
+
+def test_delete_reports_offline_store():
+    with TestClient(app) as client:
+        response = client.delete(f"/documents/{uuid4()}")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Qdrant unavailable"}
+
+
+def test_delete_reports_qdrant_rejection(monkeypatch):
+    failure = UnexpectedResponse.for_response(httpx.Response(500, text="store error"))
+    delete_points = Mock(side_effect=failure)
+    with TestClient(app) as client:
+        store = app.state.store
+        monkeypatch.setattr(store, "ensure_collection", Mock())
+        monkeypatch.setattr(store.client, "delete", delete_points)
+        response = client.delete(f"/documents/{uuid4()}")
+    delete_points.assert_called_once()
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Qdrant unavailable"}
+
+
 @pytest.mark.qdrant
 def test_delete_is_scoped_and_idempotent(collection):
     db, name = collection
-    doc = document({"text": "First page"}, {"text": "Second page"})
-    other = document({"text": "Preserve me"})
+    doc = document(
+        {"text": "The trial measured sleep duration."},
+        {"text": "Participants recorded time to fall asleep."},
+    )
+    other = document({"text": "The control group kept a sleep diary."})
+    target_id = doc["document_id"]
+    other_id = other["document_id"]
+    search_body = {"query": "sleep", "top_k": 3, "rerank": False}
     with TestClient(app) as client:
         response = client.post("/index", json={"documents": [doc, other]})
         assert response.status_code == 200
         assert db.count(name).count == 3
+
+        missing = client.delete(f"/documents/{uuid4()}")
+        assert missing.status_code == 204
+        assert missing.content == b""
+
+        before = client.post("/search", json=search_body)
+        assert before.status_code == 200
+        before_keys = [(c["document_id"], c["chunk_index"]) for c in before.json()["chunks"]]
+        assert sorted(before_keys) == sorted([(target_id, 0), (target_id, 1), (other_id, 0)])
+        points, _ = db.scroll(name, with_vectors=True)
+        preserved = [p for p in points if p.payload["document_id"] == other_id]
+        assert len(preserved) == 1
+
         for _ in range(2):
-            response = client.delete(f"/documents/{doc['document_id']}")
+            response = client.delete(f"/documents/{target_id}")
             assert response.status_code == 204
             assert response.content == b""
-            points, _ = db.scroll(name)
-            assert [p.payload["document_id"] for p in points] == [other["document_id"]]
+            points, _ = db.scroll(name, with_vectors=True)
+            assert points == preserved
+            after = client.post("/search", json=search_body)
+            assert after.status_code == 200
+            chunks = after.json()["chunks"]
+            assert [(c["document_id"], c["chunk_index"], c["text"]) for c in chunks] == [
+                (other_id, 0, other["pages"][0]["text"]),
+            ]
 
 
 @pytest.mark.qdrant
