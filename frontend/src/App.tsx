@@ -1,5 +1,9 @@
-import { createRouter } from "@solidjs/router";
-import { createSignal } from "solid-js";
+import { createRouter, useLocation, useNavigate } from "@solidjs/router";
+import { createEffect, createSignal, Show, useContext } from "solid-js";
+import { LoginForm, RegisterForm } from "./AccountForms";
+import { ApiRequestError, requestApi } from "./api";
+import { createSession, Session } from "./session";
+import { SessionApi } from "./session-api";
 import { AnswerPage } from "./AnswerPage";
 import { ImportPage } from "./ImportPage";
 import { SearchPage } from "./SearchPage";
@@ -75,35 +79,159 @@ function ServiceStatus() {
   );
 }
 
+function ProtectedPage(props: { page: typeof SearchPage; admin?: boolean }) {
+  const session = useContext(Session);
+  const navigate = useNavigate();
+  createEffect(() => session.state().kind, kind => {
+    if (kind === "guest") void navigate("/login", { replace: true });
+  });
+
+  return (
+    <Show when={session.identity()} keyed fallback={
+      <main>
+        {session.state().kind === "checking" && <p role="status">Checking your session…</p>}
+      </main>
+    }>{user => {
+      if (props.admin && user.role !== "admin") {
+        return <main><h1>Access denied</h1><p>PubMed import requires an admin account.</p></main>;
+      }
+      const request: typeof requestApi = async (path, init) => {
+        try {
+          return await requestApi(path, init);
+        } catch (error) {
+          if (error instanceof ApiRequestError && error.status === 401 && !init?.signal?.aborted) {
+            session.expire(user);
+          }
+          throw error;
+        }
+      };
+      return <SessionApi value={request}><props.page /></SessionApi>;
+    }}</Show>
+  );
+}
+
+function AccountPage(props: { mode: "login" | "register" }) {
+  const session = useContext(Session);
+  const navigate = useNavigate();
+  const location = useLocation();
+  const state = session.state;
+  const notice = () => {
+    const current = state();
+    return current.kind === "guest" ? current.notice : undefined;
+  };
+
+  createEffect(() => state().kind, kind => {
+    if (kind === "signed-in") void navigate("/search", { replace: true });
+  });
+
+  return (
+    <Show when={state().kind === "guest"} fallback={
+      <main>{state().kind === "checking" && <p role="status">Checking your session…</p>}</main>
+    }>
+      <main>
+        {props.mode === "login" ? (
+          <>
+            <h1>Log in</h1>
+            {notice() && <p role="status">{notice()}</p>}
+            <LoginForm onSubmit={credentials => session.submit("login", credentials)} />
+          </>
+        ) : (
+          <>
+            <h1>Create account</h1>
+            <RegisterForm onSubmit={async credentials => {
+              await session.submit("register", credentials);
+              if (location.pathname === "/register") void navigate("/login", { replace: true });
+            }} />
+          </>
+        )}
+      </main>
+    </Show>
+  );
+}
+
+function Header() {
+  const session = useContext(Session);
+  const navigate = useNavigate();
+  const [signingOut, setSigningOut] = createSignal(false);
+  const [logoutError, setLogoutError] = createSignal("");
+  const current = session.state;
+  const sessionError = () => {
+    const state = current();
+    return state.kind === "unavailable" ? state.message : undefined;
+  };
+
+  async function signOut() {
+    if (signingOut()) return;
+    setSigningOut(true);
+    setLogoutError("");
+    try {
+      await session.signOut();
+      void navigate("/login", { replace: true });
+    } catch (error) {
+      setLogoutError(error instanceof ApiRequestError && error.status === 403
+        ? error.message : "Could not log out. Try again.");
+    } finally {
+      setSigningOut(false);
+    }
+  }
+
+  return (
+    <header>
+      <strong>MedNexus</strong>
+      <nav aria-label="Main navigation">
+        <a href="/">Service status</a>
+        <Show when={session.identity()}>{user => (
+          <>
+            <a href="/search">Evidence search</a>
+            <a href="/answer">Ask a question</a>
+            {user().role === "admin" && <a href="/import">PubMed import</a>}
+            <a href="/upload">PDF upload</a>
+          </>
+        )}</Show>
+        {current().kind === "guest" && <><a href="/login">Log in</a><a href="/register">Create account</a></>}
+      </nav>
+      <Show when={session.identity()}>{user => (
+        <div class="session-controls">
+          <span>{user().email}</span>
+          <button disabled={signingOut()} onClick={signOut}>Log out</button>
+          {logoutError() && <span role="alert">{logoutError()}</span>}
+        </div>
+      )}</Show>
+      {sessionError() && (
+        <div class="session-controls">
+          <span role="alert">{sessionError()}</span>
+          <button onClick={session.retryRestore}>Retry session check</button>
+        </div>
+      )}
+    </header>
+  );
+}
+
 const Router = createRouter({
   routes: [
     { path: "/", component: ServiceStatus },
-    { path: "/search", component: SearchPage },
-    { path: "/answer", component: AnswerPage },
-    { path: "/import", component: ImportPage },
-    { path: "/upload", component: UploadPage },
+    { path: "/login", component: () => <AccountPage mode="login" /> },
+    { path: "/register", component: () => <AccountPage mode="register" /> },
+    { path: "/search", component: () => <ProtectedPage page={SearchPage} /> },
+    { path: "/answer", component: () => <ProtectedPage page={AnswerPage} /> },
+    { path: "/import", component: () => <ProtectedPage page={ImportPage} admin /> },
+    { path: "/upload", component: () => <ProtectedPage page={UploadPage} /> },
   ],
 });
 
 export function App() {
+  const session = createSession();
   return (
-    <Router>
-      {(props) => (
-        <>
-          <header>
-            <strong>MedNexus</strong>
-            <nav>
-              <a href="/">Service status</a>
-              <a href="/search">Evidence search</a>
-              <a href="/answer">Ask a question</a>
-              <a href="/import">PubMed import</a>
-              <a href="/upload">PDF upload</a>
-            </nav>
-          </header>
-          {props.children}
-          <footer>Clinical decision support, not diagnosis.</footer>
-        </>
-      )}
-    </Router>
+    <Session value={session}>
+      <Router>
+        {(props) => (
+          <>
+            <Header />
+            {props.children}
+            <footer>Clinical decision support, not diagnosis.</footer>
+          </>
+        )}
+      </Router>
+    </Session>
   );
 }

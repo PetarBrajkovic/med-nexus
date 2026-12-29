@@ -1,4 +1,4 @@
-import { apiError, isRecord, nullableText } from "./api";
+import { isRecord, nullableText, requestApi } from "./api";
 
 export type AnswerChunk = {
   document_id: string;
@@ -78,11 +78,11 @@ function isAnswer(value: unknown): value is AnswerResponse {
     && value.key_findings.every(isFinding) && value.citations.every(isCitation);
 }
 
-export async function requestAnswer(question: string, pageSignal: AbortSignal): Promise<AnswerResponse> {
+export async function requestAnswer(request: typeof requestApi, question: string, pageSignal: AbortSignal): Promise<AnswerResponse> {
   const deadline = AbortSignal.timeout(ANSWER_DEADLINE_MS);
   const signal = AbortSignal.any([pageSignal, deadline]);
   try {
-    const response = await fetch("/api/answer", {
+    const response = await request("answer", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question }),
@@ -90,11 +90,6 @@ export async function requestAnswer(question: string, pageSignal: AbortSignal): 
     });
     const body: unknown = await response.json();
     signal.throwIfAborted();
-    if (!response.ok) {
-      const error = apiError(body);
-      if (error) throw new AnswerRequestError(error.message);
-      throw new Error("Invalid answer error response");
-    }
     if (!isAnswer(body)) throw new Error("Invalid answer response");
     return body;
   } catch (error) {

@@ -1,5 +1,7 @@
 import { createSignal, For, onCleanup } from "solid-js";
-import { searchEvidence, SearchRequestError, type Evidence } from "./search";
+import { searchEvidence, type Evidence } from "./search";
+import { ApiRequestError } from "./api";
+import { useSessionApi } from "./session-api";
 
 type SearchState =
   | { kind: "idle" | "loading" }
@@ -37,6 +39,7 @@ function statusMessage(state: SearchState) {
 }
 
 export function SearchPage() {
+  const request = useSessionApi();
   const [state, setState] = createSignal<SearchState>({ kind: "idle" });
   const controller = new AbortController();
   onCleanup(() => controller.abort());
@@ -51,11 +54,11 @@ export function SearchPage() {
 
     setState({ kind: "loading" });
     try {
-      const evidence = await searchEvidence(query, controller.signal);
+      const evidence = await searchEvidence(request, query, controller.signal);
       if (!controller.signal.aborted) setState({ kind: "results", query, evidence });
     } catch (error) {
       if (controller.signal.aborted) return;
-      const message = error instanceof SearchRequestError
+      const message = error instanceof ApiRequestError && (error.code || error.status === 403)
         ? error.message
         : "Could not complete the search. Check the connection and try again.";
       setState({ kind: "error", message });

@@ -1,7 +1,8 @@
 import { createSignal, createUniqueId } from "solid-js";
+import { ApiRequestError, deniedMessage } from "./api";
+import type { AccountCredentials } from "./auth";
 import "./account-forms.css";
 
-export type AccountCredentials = { email: string; password: string };
 export type AccountFormProps = {
   onSubmit: (credentials: AccountCredentials) => Promise<void>;
 };
@@ -16,7 +17,7 @@ const copy = {
     action: "Log in",
     pending: "Logging in…",
     success: "Logged in.",
-    failure: "Wrong email or password",
+    failure: "Could not log in. Try again.",
     autocomplete: "current-password",
   },
   register: {
@@ -30,7 +31,8 @@ const copy = {
 
 type Field = "email" | "password";
 type Feedback =
-  | { kind: "idle" | "pending" | "success" | "failed" }
+  | { kind: "idle" | "pending" | "success" }
+  | { kind: "failed"; message: string }
   | { kind: "invalid"; field: Field; message: string };
 
 export function LoginForm(props: AccountFormProps) {
@@ -39,6 +41,16 @@ export function LoginForm(props: AccountFormProps) {
 
 export function RegisterForm(props: AccountFormProps) {
   return <AccountForm mode="register" onSubmit={props.onSubmit} />;
+}
+
+function failureMessage(error: unknown, mode: keyof typeof copy) {
+  if (error instanceof ApiRequestError) {
+    if (error.status === 403) return deniedMessage;
+    if (mode === "login" && error.status === 401) return "Wrong email or password";
+    if (mode === "register" && error.status === 409) return "An account with this email already exists.";
+    if (mode === "register" && error.status === 422) return "Check your email and password and try again.";
+  }
+  return copy[mode].failure;
 }
 
 function AccountForm(props: AccountFormProps & { mode: keyof typeof copy }) {
@@ -62,8 +74,7 @@ function AccountForm(props: AccountFormProps & { mode: keyof typeof copy }) {
     [isRegistration && guidanceId, invalid("password") && errorId].filter(Boolean).join(" ") || undefined;
   const error = () => {
     const current = feedback();
-    if (current.kind === "invalid") return current.message;
-    return current.kind === "failed" ? text.failure : "";
+    return current.kind === "invalid" || current.kind === "failed" ? current.message : "";
   };
 
   function invalidField(field: Field, message: string) {
@@ -105,8 +116,8 @@ function AccountForm(props: AccountFormProps & { mode: keyof typeof copy }) {
       emailInput.value = "";
       passwordInput.value = "";
       setFeedback({ kind: "success" });
-    } catch {
-      setFeedback({ kind: "failed" });
+    } catch (error) {
+      setFeedback({ kind: "failed", message: failureMessage(error, props.mode) });
     } finally {
       inFlight = false;
     }

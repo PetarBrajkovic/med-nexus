@@ -1,5 +1,7 @@
 import { createSignal, onCleanup, Show } from "solid-js";
-import { ImportRequestError, readJob, submitImport, type ImportRequest, type Job } from "./imports";
+import { readJob, submitImport, type ImportRequest, type Job } from "./imports";
+import { ApiRequestError } from "./api";
+import { useSessionApi } from "./session-api";
 
 function summary(job: Job) {
   if (job.status !== "completed" || !job.failed) return job.status;
@@ -21,6 +23,7 @@ function Progress(props: { job: Job }) {
 }
 
 export function ImportPage() {
+  const api = useSessionApi();
   const [byId, setById] = createSignal(false);
   const [busy, setBusyView] = createSignal(false);
   const [job, setJob] = createSignal<Job>();
@@ -50,17 +53,22 @@ export function ImportPage() {
 
   async function poll(id: number) {
     try {
-      const current = await readJob(id, signal);
+      const current = await readJob(api, id, signal);
       if (signal.aborted) return;
       setJob(current);
       if (current.status === "running") {
         timer = setTimeout(() => void poll(id), 3000);
         return;
       }
-    } catch {
+    } catch (error) {
       if (signal.aborted) return;
-      setError(`Could not refresh job ${id}. Its current status is unknown.`);
-      setResumeId(id);
+      if (error instanceof ApiRequestError && error.status === 403) {
+        setJob(undefined);
+        setError(error.message);
+      } else {
+        setError(`Could not refresh job ${id}. Its current status is unknown.`);
+        setResumeId(id);
+      }
     }
     finish();
   }
@@ -69,17 +77,20 @@ export function ImportPage() {
     begin();
     if (typeof input !== "number") setJob(undefined);
     try {
-      const id = await submitImport(input, signal);
+      const id = await submitImport(api, input, signal);
       if (signal.aborted) return;
       setJob(undefined);
       void poll(id);
     } catch (err) {
       if (signal.aborted) return;
       finish();
-      if (typeof input === "number") {
+      if (err instanceof ApiRequestError && err.status === 403) {
+        setJob(undefined);
+        setError(err.message);
+      } else if (typeof input === "number") {
         setError("Could not confirm retry. Check the job status before retrying.");
         setResumeId(input);
-      } else if ("similar_per_pmid" in input && err instanceof ImportRequestError && err.status === 422) {
+      } else if ("similar_per_pmid" in input && err instanceof ApiRequestError && err.status === 422) {
         setError("The server rejected this request. Set similar articles to 0 to import only the listed PMIDs.");
       } else {
         setError("Could not confirm the import. Check the request and connection.");

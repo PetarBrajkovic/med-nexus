@@ -1,4 +1,4 @@
-import { apiError, isRecord } from "./api";
+import { apiError, isRecord, requestApi } from "./api";
 
 export type PdfUploadJob = { job_id: number; document_id: string };
 
@@ -25,21 +25,10 @@ export type UploadFormProps = {
   onCheck: PdfUploadOperation<PdfUploadJob>;
 };
 
-export class PdfRequestError extends Error {
-  constructor(readonly status: number, readonly code?: string) {
-    super(`HTTP ${status}`);
-  }
-}
-
-async function request(path: string, pageSignal: AbortSignal, init?: RequestInit): Promise<unknown> {
+async function request(api: typeof requestApi, path: string, pageSignal: AbortSignal, init?: RequestInit): Promise<unknown> {
   pageSignal.throwIfAborted();
   const signal = AbortSignal.any([pageSignal, AbortSignal.timeout(65_000)]);
-  const response = await fetch(`/api/${path}`, { ...init, cache: "no-store", signal });
-  if (!response.ok) {
-    const body: unknown = await response.json().catch(() => undefined);
-    signal.throwIfAborted();
-    throw new PdfRequestError(response.status, apiError(body)?.code);
-  }
+  const response = await api(path, { ...init, signal });
   const body: unknown = await response.json();
   signal.throwIfAborted();
   return body;
@@ -54,22 +43,22 @@ function acceptedJob(body: unknown): PdfUploadJob {
   return { job_id: body.job_id, document_id: body.document_id };
 }
 
-export async function uploadPdf(file: File, signal: AbortSignal) {
+export async function uploadPdf(api: typeof requestApi, file: File, signal: AbortSignal) {
   const body = new FormData();
   body.append("file", file.type ? file : file.slice(0, file.size, "application/pdf"), file.name);
-  return acceptedJob(await request("documents/pdf", signal, { method: "POST", body }));
+  return acceptedJob(await request(api, "documents/pdf", signal, { method: "POST", body }));
 }
 
-export async function retryPdf(job: PdfUploadJob, signal: AbortSignal) {
-  const accepted = acceptedJob(await request(`imports/${job.job_id}/retry`, signal, { method: "POST" }));
+export async function retryPdf(api: typeof requestApi, job: PdfUploadJob, signal: AbortSignal) {
+  const accepted = acceptedJob(await request(api, `imports/${job.job_id}/retry`, signal, { method: "POST" }));
   if (accepted.job_id !== job.job_id || accepted.document_id !== job.document_id) {
     throw new Error("Retry returned a different PDF job");
   }
   return accepted;
 }
 
-export async function readPdfJob(job: PdfUploadJob, signal: AbortSignal) {
-  const body = await request(`imports/${job.job_id}`, signal);
+export async function readPdfJob(api: typeof requestApi, job: PdfUploadJob, signal: AbortSignal) {
+  const body = await request(api, `imports/${job.job_id}`, signal);
   if (!isRecord(body) || body.id !== job.job_id || body.kind !== "pdf" ||
       body.document_id !== job.document_id) throw new Error("Invalid PDF job identity");
 
@@ -88,8 +77,8 @@ function isSectionSummary(value: unknown): value is SectionSummary {
   return isRecord(value) && typeof value.title === "string" && typeof value.summary === "string";
 }
 
-export async function readPdfSummary(job: PdfUploadJob, signal: AbortSignal): Promise<PdfSummary> {
-  const body = await request(`documents/${encodeURIComponent(job.document_id)}/summary`, signal);
+export async function readPdfSummary(api: typeof requestApi, job: PdfUploadJob, signal: AbortSignal): Promise<PdfSummary> {
+  const body = await request(api, `documents/${encodeURIComponent(job.document_id)}/summary`, signal);
   if (!isRecord(body) || body.document_id !== job.document_id || typeof body.document_summary !== "string" ||
       !Array.isArray(body.section_summaries) || !body.section_summaries.every(isSectionSummary)) {
     throw new Error("Invalid PDF summary");

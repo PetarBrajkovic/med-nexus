@@ -1,4 +1,4 @@
-import { apiError, isRecord, nullableText } from "./api";
+import { isRecord, nullableText, requestApi } from "./api";
 
 export type Evidence = {
   document_id: string;
@@ -12,12 +12,6 @@ export type Evidence = {
   section: string | null;
   score?: number | null;
 };
-
-export class SearchRequestError extends Error {
-  constructor(readonly code: string, message: string) {
-    super(message);
-  }
-}
 
 function isEvidence(value: unknown): value is Evidence {
   return isRecord(value)
@@ -34,19 +28,14 @@ function isEvidence(value: unknown): value is Evidence {
     && (value.score == null || Number.isFinite(value.score));
 }
 
-export async function searchEvidence(query: string, signal: AbortSignal): Promise<Evidence[]> {
-  const response = await fetch("/api/search", {
+export async function searchEvidence(request: typeof requestApi, query: string, signal: AbortSignal): Promise<Evidence[]> {
+  const response = await request("search", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ query, top_k: 8 }),
     signal: AbortSignal.any([signal, AbortSignal.timeout(65_000)]),
   });
   const body: unknown = await response.json();
-  if (!response.ok) {
-    const error = apiError(body);
-    if (error) throw new SearchRequestError(error.code, error.message);
-    throw new Error("Invalid search error response");
-  }
   if (!isRecord(body) || !Array.isArray(body.results) || !body.results.every(isEvidence)) {
     throw new Error("Invalid search results");
   }

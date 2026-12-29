@@ -19,7 +19,10 @@ const passage = {
 const pdfQuote = "  First line on the third page.\n\nThe original quote has  spaces.";
 
 beforeEach(() => {
-  vi.stubGlobal("fetch", request.mockReset());
+  request.mockReset();
+  vi.stubGlobal("fetch", (url: string, init: RequestInit) => url === "/api/me"
+    ? Promise.resolve(Response.json({ email: "admin@example.org", role: "admin" }))
+    : request(url, init));
   vi.spyOn(window, "scrollTo").mockImplementation(() => {});
   history.replaceState(null, "", "/search");
 });
@@ -31,6 +34,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+async function openApp(heading: string) {
+  render(() => <App />);
+  await screen.findByRole("heading", { name: heading });
+}
+
 function submit(question: string) {
   const input = screen.getByRole("searchbox", { name: "Question" });
   fireEvent.input(input, { target: { value: question } });
@@ -38,10 +46,10 @@ function submit(question: string) {
   flush();
 }
 
-it("opens /search directly, sends the public JSON request, and renders chunks in server order", async () => {
+it("opens /search directly, sends the authenticated JSON request, and renders chunks in server order", async () => {
   let respond!: (response: Response) => void;
   request.mockReturnValueOnce(new Promise<Response>(resolve => { respond = resolve; }));
-  render(() => <App />);
+  await openApp("Evidence search");
   expect(screen.getByRole("heading", { name: "Evidence search" })).toBeTruthy();
   expect(screen.getByText(/clinical judgment, not diagnosis/)).toBeTruthy();
   expect(request).not.toHaveBeenCalled();
@@ -91,8 +99,8 @@ it("opens /search directly, sends the public JSON request, and renders chunks in
 it("navigates to search from the service status page", async () => {
   history.replaceState(null, "", "/");
   request.mockResolvedValueOnce(Response.json({ status: "ok", db: true, ai: true }));
-  render(() => <App />);
-  const link = screen.getByRole("link", { name: "Evidence search" });
+  await openApp("Service status");
+  const link = await screen.findByRole("link", { name: "Evidence search" });
   expect(link.getAttribute("href")).toBe("/search");
   fireEvent.click(link, { button: 0 });
   await screen.findByRole("heading", { name: "Evidence search" });
@@ -100,8 +108,8 @@ it("navigates to search from the service status page", async () => {
   expect(request).toHaveBeenCalledTimes(1);
 });
 
-it("rejects a whitespace-only question without sending a request", () => {
-  render(() => <App />);
+it("rejects a whitespace-only question without sending a request", async () => {
+  await openApp("Evidence search");
   submit("   ");
   expect(screen.getByRole("alert").textContent).toBe("Enter a question to search for evidence.");
   expect(request).not.toHaveBeenCalled();
@@ -109,7 +117,7 @@ it("rejects a whitespace-only question without sending a request", () => {
 
 it("announces when no matching evidence was found", async () => {
   request.mockResolvedValueOnce(Response.json({ results: [] }));
-  render(() => <App />);
+  await openApp("Evidence search");
   submit("A question without matches");
   await screen.findByText("No matching evidence was found in the knowledge base.");
   expect(screen.queryByRole("list")).toBeNull();
@@ -122,7 +130,7 @@ it.each([
 ] as const)("labels %s with the submitted question after an in-flight edit", async (_name, results, status) => {
   let respond!: (response: Response) => void;
   request.mockReturnValueOnce(new Promise<Response>(resolve => { respond = resolve; }));
-  render(() => <App />);
+  await openApp("Evidence search");
   submit("  Original question  ");
 
   const input = screen.getByRole<HTMLInputElement>("searchbox", { name: "Question" });
@@ -141,7 +149,7 @@ it("removes previous evidence while loading and shows the API message on failure
   request.mockResolvedValueOnce(Response.json({ results: [passage] }))
     .mockReturnValueOnce(new Promise<Response>(resolve => { respond = resolve; }))
     .mockResolvedValueOnce(Response.json({ results: [] }));
-  render(() => <App />);
+  await openApp("Evidence search");
   submit("First question");
   await screen.findByRole("heading", { name: "Test article" });
 
@@ -168,7 +176,7 @@ it.each([
   ["a zero-based page", () => Response.json({ results: [{ ...passage, page: 0 }] })],
 ] as const)("shows a fallback error without evidence on %s", async (_name, reply) => {
   request.mockImplementationOnce(reply);
-  render(() => <App />);
+  await openApp("Evidence search");
   submit("A question");
   const message = await screen.findByText(/Could not complete the search/);
   expect(screen.getByRole("alert").contains(message)).toBe(true);
@@ -177,7 +185,7 @@ it.each([
 
 it("aborts the request when leaving the search page", async () => {
   request.mockReturnValueOnce(new Promise<Response>(() => {}));
-  render(() => <App />);
+  await openApp("Evidence search");
   submit("A question");
   fireEvent.click(screen.getByRole("link", { name: "PubMed import" }), { button: 0 });
   await screen.findByRole("heading", { name: "PubMed import" });

@@ -183,7 +183,7 @@ it.each([12, 128])("accepts %i Unicode code points for registration without comp
 });
 
 it.each([
-  ["login", "Logging in…", "Wrong email or password", "Logged in."],
+  ["login", "Logging in…", "Could not log in. Try again.", "Logged in."],
   ["register", "Creating account…", "Could not create the account. Try again.", "Account created."],
 ] as const)("blocks duplicate %s attempts while pending, hides rejection details, and lets the user retry", async (mode, pending, error, success) => {
   const { form, email, password, button, onSubmit } = setup(mode);

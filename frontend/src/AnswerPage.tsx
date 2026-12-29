@@ -1,8 +1,11 @@
 import { createSignal, onCleanup } from "solid-js";
 import { AnswerPanel } from "./AnswerPanel";
 import { AnswerRequestError, requestAnswer, type AnswerPanelState } from "./answer";
+import { ApiRequestError } from "./api";
+import { useSessionApi } from "./session-api";
 
 export function AnswerPage() {
+  const request = useSessionApi();
   const [state, setState] = createSignal<{ panel: AnswerPanelState; question?: string }>({
     panel: { kind: "idle" },
   });
@@ -22,11 +25,12 @@ export function AnswerPage() {
     inFlight = true;
     setState({ question, panel: { kind: "loading" } });
     try {
-      const response = await requestAnswer(question, page.signal);
+      const response = await requestAnswer(request, question, page.signal);
       if (!page.signal.aborted) setState({ question, panel: { kind: "result", response } });
     } catch (error) {
       if (page.signal.aborted) return;
-      const message = error instanceof AnswerRequestError
+      const message = error instanceof AnswerRequestError ||
+        (error instanceof ApiRequestError && (error.code || error.status === 403))
         ? error.message
         : "Could not get an answer. Check the connection and try again.";
       setState({ panel: { kind: "error", message } });

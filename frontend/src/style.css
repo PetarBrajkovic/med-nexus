@@ -88,6 +88,8 @@ footer {
 }
 
 nav { display: flex; flex-wrap: wrap; gap: 1.25rem; }
+.session-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 0.75rem; }
+.session-controls span { overflow-wrap: anywhere; }
 form, form label { display: grid; gap: 0.4rem; }
 form { margin: 1.5rem 0; gap: 1rem; }
 form button { justify-self: start; }

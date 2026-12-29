@@ -20,7 +20,10 @@ const abstention = {
 } satisfies AnswerResponse;
 
 beforeEach(() => {
-  vi.stubGlobal("fetch", request.mockReset());
+  request.mockReset();
+  vi.stubGlobal("fetch", (url: string, init: RequestInit) => url === "/api/me"
+    ? Promise.resolve(Response.json({ email: "admin@example.org", role: "admin" }))
+    : request(url, init));
   vi.spyOn(window, "scrollTo").mockImplementation(() => {});
   history.replaceState(null, "", "/answer");
 });
@@ -38,6 +41,11 @@ function input() {
 
 function button() {
   return screen.getByRole<HTMLButtonElement>("button", { name: "Get answer" });
+}
+
+async function openApp(heading: string) {
+  render(() => <App />);
+  await screen.findByRole("heading", { name: heading });
 }
 
 function submit(question: string) {
@@ -59,7 +67,7 @@ function deferResponse() {
 
 it("posts only the question to Rust and shows progress until the cited answer arrives", async () => {
   const respond = deferResponse();
-  render(() => <App />);
+  await openApp("Ask a question");
   expect(screen.getByRole("heading", { name: "Ask a question" })).toBeTruthy();
   expect(request).not.toHaveBeenCalled();
 
@@ -94,7 +102,7 @@ it("posts only the question to Rust and shows progress until the cited answer ar
 it("clears a previous answer on submit and displays retrieved evidence when the model abstains despite an above-cutoff chunk", async () => {
   request.mockResolvedValueOnce(Response.json(answer));
   const respond = deferResponse();
-  render(() => <App />);
+  await openApp("Ask a question");
   submit("What did the trial measure?");
   await screen.findByRole("heading", { name: "Answer" });
 
@@ -110,8 +118,8 @@ it("clears a previous answer on submit and displays retrieved evidence when the 
   expect(screen.getByText("Question submitted: What was omitted?")).toBeTruthy();
 });
 
-it("rejects a whitespace-only question without contacting Rust", () => {
-  render(() => <App />);
+it("rejects a whitespace-only question without contacting Rust", async () => {
+  await openApp("Ask a question");
   submit("   ");
   expect(request).not.toHaveBeenCalled();
   expect(screen.getByRole("alert").textContent).toBe("Enter a question to get an answer.");
@@ -124,7 +132,7 @@ it.each([
 ] as const)("shows the Rust error on HTTP %i (%s) and allows retry", async (status, code, message) => {
   request.mockResolvedValueOnce(Response.json({ error: { code, message } }, { status }))
     .mockResolvedValueOnce(Response.json(answer));
-  render(() => <App />);
+  await openApp("Ask a question");
   const question = "What did the trial measure?";
   submit(question);
   await screen.findByText(message);
@@ -142,12 +150,12 @@ it.each([
 
 it("allows another request after the browser deadline aborts an unanswered request", async () => {
   const clock = new AbortController();
-  const deadline = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(clock.signal);
   request.mockImplementationOnce((_url, options) => new Promise((_resolve, reject) => {
     const signal = options!.signal!;
     signal.addEventListener("abort", () => reject(signal.reason), { once: true });
   })).mockResolvedValueOnce(Response.json(answer));
-  render(() => <App />);
+  await openApp("Ask a question");
+  const deadline = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(clock.signal);
   submit("What did the trial measure?");
   expect(deadline.mock.calls[0][0]).toBeGreaterThan(180_000);
   clock.abort(new DOMException("Deadline elapsed", "TimeoutError"));
@@ -164,7 +172,7 @@ it.each([
   ["malformed citation", () => Response.json({ ...answer, citations: [{ marker: 1 }] })],
 ] as const)("shows a fallback error for %s", async (_name, reply) => {
   request.mockImplementationOnce(async () => reply());
-  render(() => <App />);
+  await openApp("Ask a question");
   submit("What did the trial measure?");
   await screen.findByText(/Could not get an answer/);
   expect(screen.getByRole("status").textContent).toBe("");
@@ -176,7 +184,7 @@ it("navigates between search and answers, aborting and ignoring a late response 
   history.replaceState(null, "", "/search");
   const respond = deferResponse();
   request.mockResolvedValueOnce(Response.json(abstention));
-  render(() => <App />);
+  await openApp("Evidence search");
   expect(screen.getByRole("heading", { name: "Evidence search" })).toBeTruthy();
   await navigate("Ask a question");
   expect(location.pathname).toBe("/answer");
