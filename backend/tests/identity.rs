@@ -198,17 +198,28 @@ async fn seed_does_not_add_a_second_admin_if_one_already_exists(pool: MySqlPool)
 
 #[sqlx::test(migrations = false)]
 async fn startup_seed_is_durable_across_process_restarts(pool: MySqlPool) {
-    const EMAIL: &str = "seed@example.org";
+    const EMAIL: &str = "读者@example.org";
+    const LITERAL_PASSWORD: &str = "  example $WORD phrase  ";
     const CHANGED_PASSWORD: &str = "a replacement phrase";
-    start_until_bind(&pool, EMAIL, PASSWORD).await;
-    let seeded = authenticate(&pool, credentials(EMAIL, PASSWORD))
+    let dotenv = format!(
+        "WORD=expanded\nADMIN_SEED_EMAIL={EMAIL}\nADMIN_SEED_PASSWORD='{LITERAL_PASSWORD}'\n"
+    );
+    start_until_bind(&pool, EMAIL, LITERAL_PASSWORD, Some(&dotenv)).await;
+    let seeded = authenticate(&pool, credentials(EMAIL, LITERAL_PASSWORD))
         .await
         .unwrap();
+    assert_eq!(seeded.email, EMAIL);
     assert_eq!(seeded.role, Role::Admin);
+    for wrong in [LITERAL_PASSWORD.trim(), "  example expanded phrase  "] {
+        assert!(matches!(
+            authenticate(&pool, credentials(EMAIL, wrong)).await,
+            Err(IdentityError::InvalidCredentials)
+        ));
+    }
 
-    start_until_bind(&pool, EMAIL, CHANGED_PASSWORD).await;
+    start_until_bind(&pool, EMAIL, CHANGED_PASSWORD, None).await;
     assert_eq!(
-        authenticate(&pool, credentials(EMAIL, PASSWORD))
+        authenticate(&pool, credentials(EMAIL, LITERAL_PASSWORD))
             .await
             .unwrap(),
         seeded
@@ -223,7 +234,7 @@ async fn startup_seed_is_durable_across_process_restarts(pool: MySqlPool) {
         .execute(&pool)
         .await
         .unwrap();
-    start_until_bind(&pool, "other@example.org", CHANGED_PASSWORD).await;
+    start_until_bind(&pool, "other@example.org", CHANGED_PASSWORD, None).await;
     let users: Vec<(u64, Role)> = sqlx::query_as("SELECT id, role FROM users")
         .fetch_all(&pool)
         .await
@@ -231,33 +242,39 @@ async fn startup_seed_is_durable_across_process_restarts(pool: MySqlPool) {
     assert_eq!(users, [(seeded.id, Role::User)]);
 }
 
-async fn start_until_bind(pool: &MySqlPool, email: &str, password: &str) {
+async fn start_until_bind(pool: &MySqlPool, email: &str, password: &str, dotenv: Option<&str>) {
     let url = pool.connect_options().to_url_lossy();
     assert!(url.path().starts_with("/_sqlx_test_"));
     let port = TcpListener::bind("127.0.0.1:0").unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    std::fs::write(cwd.path().join(".env"), "").unwrap();
-    let output = timeout(
-        Duration::from_secs(15),
-        Command::new(env!("CARGO_BIN_EXE_backend"))
-            .kill_on_drop(true)
-            .current_dir(cwd.path())
-            .env("DATABASE_URL", url.as_str())
-            .env("PYTHON_URL", "http://127.0.0.1:8000")
-            .env("BIND_ADDR", port.local_addr().unwrap().to_string())
+    std::fs::write(cwd.path().join(".env"), dotenv.unwrap_or_default()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_backend"));
+    command
+        .kill_on_drop(true)
+        .current_dir(cwd.path())
+        .env("DATABASE_URL", url.as_str())
+        .env("PYTHON_URL", "http://127.0.0.1:8000")
+        .env("BIND_ADDR", port.local_addr().unwrap().to_string())
+        .env_remove("WORD")
+        .env_remove("ADMIN_SEED_EMAIL")
+        .env_remove("ADMIN_SEED_PASSWORD")
+        .env("RUST_LOG", "info,sqlx=debug");
+    if dotenv.is_none() {
+        command
             .env("ADMIN_SEED_EMAIL", email)
-            .env("ADMIN_SEED_PASSWORD", password)
-            .env("RUST_LOG", "info,sqlx=debug")
-            .output(),
-    )
-    .await
-    .expect("backend did not exit after the expected bind failure")
-    .expect("could not launch backend");
+            .env("ADMIN_SEED_PASSWORD", password);
+    }
+    let output = timeout(Duration::from_secs(15), command.output())
+        .await
+        .expect("backend did not exit after the expected bind failure")
+        .expect("could not launch backend");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("could not bind API listener"));
     for stream in [&output.stdout, &output.stderr] {
         let logs = String::from_utf8_lossy(stream);
-        assert!(!logs.contains(email) && !logs.contains(password) && !logs.contains("$argon2"));
+        assert!(
+            !logs.contains(email) && !logs.contains(password.trim()) && !logs.contains("$argon2")
+        );
     }
 }
 
