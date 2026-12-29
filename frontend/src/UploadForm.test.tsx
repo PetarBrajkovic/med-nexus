@@ -6,6 +6,11 @@ import type { PdfUploadResult, UploadFormProps } from "./upload";
 
 const job = { job_id: 42, document_id: "95f1a3bf-8f20-47ff-9ad7-9568e25b6dc3" };
 
+const completed = {
+  kind: "completed",
+  summary: { document_id: job.document_id, document_summary: "Overview", section_summaries: [] },
+} satisfies PdfUploadResult;
+
 function pdf() {
   return new File(["example"], "example.pdf", { type: "application/pdf" });
 }
@@ -19,7 +24,8 @@ function pendingResult() {
 function setup() {
   const onSubmit = vi.fn<UploadFormProps["onSubmit"]>();
   const onRetry = vi.fn<UploadFormProps["onRetry"]>();
-  const { unmount } = render(() => <UploadForm onSubmit={onSubmit} onRetry={onRetry} />);
+  const onCheck = vi.fn<UploadFormProps["onCheck"]>();
+  const { unmount } = render(() => <UploadForm onSubmit={onSubmit} onRetry={onRetry} onCheck={onCheck} />);
   const picker = screen.getByLabelText<HTMLInputElement>("PDF file");
   const form = picker.form!;
   return { picker, form, onSubmit, onRetry, unmount };
@@ -41,6 +47,7 @@ it("explains shared visibility, the patient-data ban and no OCR before selection
   const { picker } = setup();
   const guidance = document.getElementById(picker.getAttribute("aria-describedby")!)!.textContent;
   expect(guidance).toContain("visible to all MedNexus users");
+  expect(guidance).toContain("Upload public literature only.");
   expect(guidance).toContain("Do not upload patient data");
   expect(guidance).toContain("Image-only scans are not supported");
   expect(picker.name).toBe("file");
@@ -77,11 +84,11 @@ it.each([
 it("accepts 20 MiB and a case-insensitive PDF suffix when MIME is missing", async () => {
   const { picker, form, onSubmit } = setup();
   const file = new File([new Uint8Array(20_971_520)], "example.PDF");
-  onSubmit.mockResolvedValue({ kind: "completed" });
+  onSubmit.mockResolvedValue(completed);
   choose(picker, file);
   fireEvent.submit(form);
   await settle();
-  expect(onSubmit).toHaveBeenCalledExactlyOnceWith(file, expect.any(AbortSignal));
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith(file, expect.any(AbortSignal), expect.any(Function));
   expect(screen.getByRole("status").textContent).toBe("PDF processing complete.");
 });
 
@@ -95,13 +102,13 @@ it("submits once, shows indeterminate progress, and requires reset before anothe
   fireEvent.submit(form);
   fireEvent.reset(form);
   flush();
-  expect(onSubmit).toHaveBeenCalledExactlyOnceWith(file, expect.any(AbortSignal));
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith(file, expect.any(AbortSignal), expect.any(Function));
   expect(screen.getByRole("status").textContent).toBe("Processing PDF…");
   expect(screen.getByRole("progressbar", { name: "PDF processing" }).hasAttribute("value")).toBe(false);
   expect(picker.disabled).toBe(true);
   expect(picker.files?.[0]).toBe(file);
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Reset" }).disabled).toBe(true);
-  result.finish({ kind: "completed" });
+  result.finish(completed);
   await settle();
   expect(screen.getByRole("status").textContent).toBe("PDF processing complete.");
   expect(screen.queryByRole("progressbar")).toBeNull();
@@ -131,11 +138,11 @@ it("retries an eligible failure by job identity without submitting the file agai
   fireEvent.click(retry);
   fireEvent.submit(form);
   flush();
-  expect(onRetry).toHaveBeenCalledExactlyOnceWith(job, expect.any(AbortSignal));
+  expect(onRetry).toHaveBeenCalledExactlyOnceWith(job, expect.any(AbortSignal), expect.any(Function));
   expect(onSubmit).toHaveBeenCalledTimes(1);
   expect(screen.getByRole("status").textContent).toBe("Processing PDF…");
   expect(screen.getByRole("alert").textContent).toBe("");
-  result.finish({ kind: "completed" });
+  result.finish(completed);
   await settle();
   expect(screen.getByRole("status").textContent).toBe("PDF processing complete.");
 });
@@ -170,7 +177,7 @@ it("shows a non-retryable PDF rejection and lets the user start over", async () 
 
 it("clears validation on reset and accepts a replacement file after an invalid selection", async () => {
   const { picker, form, onSubmit } = setup();
-  onSubmit.mockResolvedValue({ kind: "completed" });
+  onSubmit.mockResolvedValue(completed);
   choose(picker, new File([], "empty.pdf"));
   fireEvent.reset(form);
   flush();
@@ -182,7 +189,7 @@ it("clears validation on reset and accepts a replacement file after an invalid s
   expect(screen.getByRole("alert").textContent).toBe("");
   fireEvent.submit(form);
   await settle();
-  expect(onSubmit).toHaveBeenCalledExactlyOnceWith(file, expect.any(AbortSignal));
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith(file, expect.any(AbortSignal), expect.any(Function));
 });
 
 it("aborts the callback signal on unmount", async () => {
@@ -195,6 +202,6 @@ it("aborts the callback signal on unmount", async () => {
   expect(signal.aborted).toBe(false);
   unmount();
   expect(signal.aborted).toBe(true);
-  result.finish({ kind: "completed" });
+  result.finish(completed);
   await settle();
 });
