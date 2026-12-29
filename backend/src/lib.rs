@@ -2,6 +2,7 @@ mod answer;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod identity;
 mod imports;
 pub mod pdf_ingest;
 pub mod pdf_upload;

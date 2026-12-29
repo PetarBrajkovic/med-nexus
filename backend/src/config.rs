@@ -4,6 +4,8 @@ use std::{
     path::PathBuf,
 };
 
+use crate::identity::Credentials;
+
 const DEFAULT_STATIC_DIR: &str = "../frontend/dist";
 
 #[derive(Debug)]
@@ -43,6 +45,30 @@ pub fn load_config(vars: &HashMap<String, String>) -> Result<Config, ConfigError
         bind_address,
         static_dir,
     })
+}
+
+pub fn load_admin_seed(vars: &HashMap<String, String>) -> Result<Option<Credentials>, ConfigError> {
+    let email = vars
+        .get("ADMIN_SEED_EMAIL")
+        .filter(|value| !value.is_empty());
+    let password = vars
+        .get("ADMIN_SEED_PASSWORD")
+        .filter(|value| !value.is_empty());
+    match (email, password) {
+        (None, None) => Ok(None),
+        (Some(email), Some(password)) => Ok(Some(Credentials {
+            email: email.clone(),
+            password: password.clone(),
+        })),
+        _ => Err(ConfigError::Missing {
+            key: if email.is_none() {
+                "ADMIN_SEED_EMAIL"
+            } else {
+                "ADMIN_SEED_PASSWORD"
+            }
+            .into(),
+        }),
+    }
 }
 
 fn read_env(vars: &HashMap<String, String>, key: &str) -> Result<String, ConfigError> {
@@ -115,6 +141,27 @@ mod tests {
     fn fails_when_bind_addr_malformed() {
         let result = load_config(&with("BIND_ADDR", "nestotamo"));
         assert!(matches!(result, Err(ConfigError::Invalid { key, .. }) if key == "BIND_ADDR"));
+    }
+
+    #[test]
+    fn seed_is_optional_but_requires_both_values_and_preserves_password() {
+        let mut vars = HashMap::new();
+        assert!(load_admin_seed(&vars).unwrap().is_none());
+        vars.insert("ADMIN_SEED_EMAIL".into(), "".into());
+        vars.insert("ADMIN_SEED_PASSWORD".into(), "".into());
+        assert!(load_admin_seed(&vars).unwrap().is_none());
+        vars.insert("ADMIN_SEED_PASSWORD".into(), "  example phrase  ".into());
+        assert!(
+            matches!(load_admin_seed(&vars), Err(ConfigError::Missing { key }) if key == "ADMIN_SEED_EMAIL")
+        );
+        vars.insert("ADMIN_SEED_EMAIL".into(), "seed@example.org".into());
+        let credentials = load_admin_seed(&vars).unwrap().unwrap();
+        assert_eq!(credentials.email, "seed@example.org");
+        assert_eq!(credentials.password, "  example phrase  ");
+        vars.remove("ADMIN_SEED_PASSWORD");
+        assert!(
+            matches!(load_admin_seed(&vars), Err(ConfigError::Missing { key }) if key == "ADMIN_SEED_PASSWORD")
+        );
     }
 
     #[test]

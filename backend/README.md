@@ -45,7 +45,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-`cargo test` needs MySQL running and `DATABASE_URL` set: the repository tests run against real, throwaway databases.
+`cargo test` needs MySQL running. For tests, override `DATABASE_URL` to a
+separate disposable schema (for example, `_sqlx_test_control`), not the app
+schema. SQLx records test bookkeeping there and creates throwaway databases
+for the individual tests.
 
 ## Browser evidence search (#63)
 
@@ -276,3 +279,37 @@ The Rust test constructs the PDF, posts it to the unmounted upload subrouter,
 and compares the stored bytes with the exported fixture. The PDF uses escaped
 names in the xref stream dictionary (`/Ty#70e/X#52ef`) and contains one synthetic
 page. No Python server or live application database is needed.
+
+## Browser identity payloads (#80; routes arrive in #83)
+
+`POST /api/register` and `POST /api/login` use `Content-Type: application/json`
+with the same body:
+
+```json
+{"email":"reader@example.org","password":"example phrase"}
+```
+
+Send only `email` and `password`; a `role` field is rejected. Registration always
+creates a `user`. Rust trims and lowercases email, requires a nonempty local part
+and domain with one `@` and no whitespace or control characters, and limits it to
+254 characters. Case variants are duplicates. Registration requires 12–128
+Unicode characters in the password, with no composition rules. Passwords are
+used exactly as provided and stored only as salted Argon2id hashes. Invalid login
+credentials return the same message: `Wrong email or password`.
+
+To bootstrap the first admin, set both `ADMIN_SEED_EMAIL` and
+`ADMIN_SEED_PASSWORD` in the backend's private `.env` before startup. The same
+email and password rules apply. Quote the `.env` password value if it includes
+leading or trailing spaces. The seed runs after migrations and before serving;
+with both values unset or empty it does nothing. If the address already belongs
+to a normal user, startup fails without modifying that user; choose an unused
+address. Once seeding succeeds (or an admin already exists at the configured
+seed attempt), later starts do not create another admin, reset credentials or
+restore a demoted role. Remove both seed values from `.env` after setup. Setting
+only one is a startup configuration error.
+
+For a local verification without starting the app, run
+`SQLX_OFFLINE=true cargo test --test identity` with a disposable MySQL test
+configuration. The upgrade test starts from the S3 migrations. The restart test
+runs the backend against a throwaway database and keeps its HTTP port occupied
+so it cannot serve requests.
