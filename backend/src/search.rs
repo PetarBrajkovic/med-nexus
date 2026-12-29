@@ -5,7 +5,7 @@ use axum::{
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{AppState, db::documents, error::AppError, python::SearchRequest};
+use crate::{AppState, auth::SignedIn, db::documents, error::AppError, python::SearchRequest};
 
 #[derive(Serialize)]
 pub(crate) struct SearchResults {
@@ -27,6 +27,7 @@ struct Evidence {
 }
 
 pub(crate) async fn search(
+    SignedIn(_): SignedIn,
     State(state): State<AppState>,
     body: Result<Json<SearchRequest>, JsonRejection>,
 ) -> Result<Json<SearchResults>, AppError> {

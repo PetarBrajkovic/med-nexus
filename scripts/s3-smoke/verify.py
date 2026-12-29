@@ -254,6 +254,7 @@ def verify_pubmed(stack, page, pdf_points):
 
 
 def checks(stack, page):
+    stack.sign_in(page)
     receipt, started = upload(page, PDF_NAME)
     before = interrupt_after_index(stack, page, receipt, started)
     points = complete_retry(stack, page, receipt, before)

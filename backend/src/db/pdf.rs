@@ -9,23 +9,26 @@ pub(crate) async fn register(
     document_id: Uuid,
     file_path: &str,
     original_filename: Option<&str>,
+    actor: u64,
 ) -> Result<u64, sqlx::Error> {
     let job = sqlx::query(
-        "INSERT INTO ingest_jobs (kind, params, status, total) VALUES ('pdf', ?, 'queued', 1)",
+        "INSERT INTO ingest_jobs (kind, params, status, total, started_by) VALUES ('pdf', ?, 'queued', 1, ?)",
     )
     .bind(Json(serde_json::json!({"document_id": document_id})))
+    .bind(actor)
     .execute(&mut *tx)
     .await?;
     let job_id = job.last_insert_id();
     sqlx::query(
-        "INSERT INTO documents (id, source, title, status, ingest_job_id, file_path, original_filename)
-         VALUES (?, 'pdf', ?, 'pending', ?, ?, ?)",
+        "INSERT INTO documents (id, source, title, status, ingest_job_id, file_path, original_filename, uploaded_by)
+         VALUES (?, 'pdf', ?, 'pending', ?, ?, ?, ?)",
     )
     .bind(document_id)
     .bind(original_filename.unwrap_or("Uploaded PDF"))
     .bind(job_id)
     .bind(file_path)
     .bind(original_filename)
+    .bind(actor)
     .execute(tx)
     .await?;
     Ok(job_id)

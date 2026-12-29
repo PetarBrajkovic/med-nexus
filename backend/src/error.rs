@@ -5,10 +5,22 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::python::PythonError;
+use crate::{identity::IdentityError, python::PythonError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
+    #[error("sign in required")]
+    Unauthorized,
+    #[error("admin role required")]
+    Forbidden,
+    #[error("untrusted request Origin")]
+    UntrustedOrigin,
+    #[error("internal error")]
+    Internal,
+    #[error(transparent)]
+    Session(#[from] tower_sessions::session::Error),
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
     #[error("job already running")]
     JobRunning,
     #[error("PDF job cannot be retried")]
@@ -34,6 +46,45 @@ pub enum AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, code, message) = match &self {
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Sign in required.",
+            ),
+            Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden", "Admin role required."),
+            Self::UntrustedOrigin => (
+                StatusCode::FORBIDDEN,
+                "untrusted_origin",
+                "Untrusted request Origin.",
+            ),
+            Self::Identity(
+                error @ (IdentityError::InvalidEmail | IdentityError::InvalidPassword),
+            ) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_registration",
+                match error {
+                    IdentityError::InvalidEmail => "Enter a valid email address",
+                    _ => "Password must contain 12–128 characters",
+                },
+            ),
+            Self::Identity(IdentityError::InvalidCredentials) => (
+                StatusCode::UNAUTHORIZED,
+                "invalid_credentials",
+                "Wrong email or password",
+            ),
+            Self::Identity(IdentityError::DuplicateEmail) => (
+                StatusCode::CONFLICT,
+                "duplicate_email",
+                "Email is already registered",
+            ),
+            Self::Identity(_) | Self::Session(_) | Self::Internal => {
+                tracing::error!(error = %self, "authentication operation failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "An internal error occurred.",
+                )
+            }
             Self::JobRunning => (
                 StatusCode::CONFLICT,
                 "job_running",

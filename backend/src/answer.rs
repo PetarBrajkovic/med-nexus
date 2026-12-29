@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
+    auth::SignedIn,
     db::documents,
     error::AppError,
     python::{AnswerResponse, Citation, KeyFinding, PythonError, SearchChunk},
@@ -40,6 +41,7 @@ struct EnrichedCitation {
 }
 
 pub(crate) async fn answer(
+    SignedIn(_): SignedIn,
     State(state): State<AppState>,
     body: Result<Json<Question>, JsonRejection>,
 ) -> Result<Json<Answer>, AppError> {

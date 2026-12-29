@@ -1,34 +1,26 @@
+mod common;
+
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
 use backend::{
-    AppState, app,
-    config::Config,
+    app,
     db::documents::{DocumentStatus, find_by_pmid},
-    python::PythonClient,
+    identity::Role,
 };
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, time::Duration};
 use tower::ServiceExt;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_json, method, path},
 };
 
-fn router(pool: &MySqlPool, server: &MockServer) -> axum::Router {
-    let state = AppState {
-        pool: pool.clone(),
-        python: PythonClient::new(&server.uri()).unwrap(),
-        config: Arc::new(Config {
-            database_url: String::new(),
-            python_url: server.uri(),
-            bind_address: "127.0.0.1:0".parse().unwrap(),
-            static_dir: ".".into(),
-        }),
-    };
-    app(state)
+async fn router(pool: &MySqlPool, server: &MockServer) -> axum::Router {
+    let state = common::state(pool.clone(), Path::new("."), &server.uri());
+    common::signed_in(app(state), pool, Role::Admin).await
 }
 
 async fn import(
@@ -41,7 +33,7 @@ async fn import(
         .header("content-type", "application/json")
         .body(Body::from(request.to_string()))
         .unwrap();
-    send(router(pool, server), req, status).await
+    send(router(pool, server).await, req, status).await
 }
 
 async fn send(router: axum::Router, req: Request<Body>, status: StatusCode) -> Value {
@@ -82,7 +74,7 @@ async fn finished(api: &axum::Router, id: u64, expected: &str) -> Value {
 
 async fn completed(pool: &MySqlPool, server: &MockServer, request: Value) -> Value {
     let id = start(pool, server, request).await;
-    let job = finished(&router(pool, server), id, "completed").await;
+    let job = finished(&router(pool, server).await, id, "completed").await;
     json!({"total":job["total"],"indexed":job["indexed"],"failed":job["failed"]})
 }
 
@@ -145,7 +137,7 @@ async fn saves_pending_before_indexing_title_and_abstract(pool: MySqlPool) {
         .mount(&server)
         .await;
     let id = start(&pool, &server, request.clone()).await;
-    let api = router(&pool, &server);
+    let api = router(&pool, &server).await;
     let body = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
@@ -164,6 +156,14 @@ async fn saves_pending_before_indexing_title_and_abstract(pool: MySqlPool) {
             .await
             .unwrap();
     assert_eq!(params.0, request);
+    let actor: String = sqlx::query_scalar(
+        "SELECT email FROM users JOIN ingest_jobs ON users.id = started_by WHERE ingest_jobs.id = ?",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(actor, "fixture-admin@example.org");
     let linked: u64 = sqlx::query_scalar("SELECT ingest_job_id FROM documents WHERE pmid = '42'")
         .fetch_one(&pool)
         .await
@@ -294,7 +294,7 @@ async fn bounds_python_calls_and_continues_after_failed_middle_fetch(pool: MySql
         .mount(&server)
         .await;
     let id = start(&pool, &server, json!({"pmids":ids})).await;
-    let api = router(&pool, &server);
+    let api = router(&pool, &server).await;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let job = poll(&api, &id.to_string(), StatusCode::OK).await;
@@ -347,7 +347,7 @@ async fn rejects_invalid_requests_before_creating_a_job_or_calling_python(pool: 
 #[sqlx::test]
 async fn distinguishes_invalid_and_unknown_job_ids(pool: MySqlPool) {
     let server = MockServer::start().await;
-    let api = router(&pool, &server);
+    let api = router(&pool, &server).await;
     let invalid = poll(&api, "hello", StatusCode::UNPROCESSABLE_ENTITY).await;
     assert_eq!(invalid["error"]["code"], "bad_request");
     let missing = poll(&api, "999", StatusCode::NOT_FOUND).await;
@@ -366,7 +366,7 @@ async fn query_resolution_error_interrupts_an_accepted_job(pool: MySqlPool) {
     )
     .await;
     let id = start(&pool, &server, request).await;
-    let api = router(&pool, &server);
+    let api = router(&pool, &server).await;
     let job = finished(&api, id, "interrupted").await;
     assert_eq!(job["total"], 0);
     assert_eq!(job["indexed"], 0);
@@ -386,7 +386,7 @@ async fn query_resolution_error_interrupts_an_accepted_job(pool: MySqlPool) {
 #[sqlx::test]
 async fn resolved_empty_query_can_be_retried_without_work(pool: MySqlPool) {
     let server = MockServer::start().await;
-    let api = router(&pool, &server);
+    let api = router(&pool, &server).await;
     let request = json!({"query":"aspirin","max_results":5});
     post(
         &server,
@@ -432,7 +432,7 @@ async fn successful_index(server: &MockServer) {
 #[sqlx::test]
 async fn reimport_skips_indexed_and_retry_is_a_no_op(pool: MySqlPool) {
     let server = MockServer::start().await;
-    let api = router(&pool, &server);
+    let api = router(&pool, &server).await;
     let request = mock_articles(&server, &["11", "12"]).await;
     successful_index(&server).await;
     let first = start(&pool, &server, request.clone()).await;
@@ -475,7 +475,7 @@ async fn reimport_reuses_failed_uuid_and_transfers_job_link(pool: MySqlPool) {
     let request = mock_articles(&server, &["42"]).await;
     successful_index(&server).await;
     let id = start(&pool, &server, request).await;
-    let done = finished(&router(&pool, &server), id, "completed").await;
+    let done = finished(&router(&pool, &server).await, id, "completed").await;
     assert_eq!(done["indexed"], 1);
     assert_eq!(done["failed"], 0);
     let requests = server.received_requests().await.unwrap();
@@ -496,7 +496,7 @@ async fn reimport_reuses_failed_uuid_and_transfers_job_link(pool: MySqlPool) {
 #[sqlx::test]
 async fn restart_and_retry_recovers_only_linked_failed_and_pending_rows(pool: MySqlPool) {
     let server = MockServer::start().await;
-    let api = router(&pool, &server);
+    let api = router(&pool, &server).await;
     sqlx::query(
         "INSERT INTO ingest_jobs (id, kind, params, total, skipped, failed) VALUES
         (1, 'pubmed', '{}', 4, 1, 1), (2, 'pubmed', '{}', 1, 0, 0)",
@@ -558,7 +558,7 @@ async fn restart_and_retry_recovers_only_linked_failed_and_pending_rows(pool: My
 #[sqlx::test]
 async fn retry_fetch_failure_keeps_the_row_retryable_without_double_counting(pool: MySqlPool) {
     let server = MockServer::start().await;
-    let api = router(&pool, &server);
+    let api = router(&pool, &server).await;
     let request = mock_articles(&server, &["42"]).await;
     Mock::given(path("/index"))
         .respond_with(ResponseTemplate::new(503))
@@ -602,7 +602,7 @@ async fn retry_fetch_failure_keeps_the_row_retryable_without_double_counting(poo
 #[sqlx::test]
 async fn interrupted_mixed_batch_preserves_skips_on_retry(pool: MySqlPool) {
     let server = MockServer::start().await;
-    let api = router(&pool, &server);
+    let api = router(&pool, &server).await;
     let request = mock_articles(&server, &["1"]).await;
     successful_index(&server).await;
     assert_eq!(completed(&pool, &server, request).await["indexed"], 1);
@@ -652,7 +652,7 @@ async fn interrupted_mixed_batch_preserves_skips_on_retry(pool: MySqlPool) {
 #[sqlx::test]
 async fn expands_indexed_seeds_and_retries_only_failed_related_articles(pool: MySqlPool) {
     let server = MockServer::start().await;
-    let api = router(&pool, &server);
+    let api = router(&pool, &server).await;
     let mut seed = mock_articles(&server, &["1"]).await;
     seed["similar_per_pmid"] = json!(0);
     successful_index(&server).await;
@@ -747,7 +747,7 @@ async fn deduplicates_expansion_across_seed_batches_before_bounded_fetches(pool:
 #[sqlx::test]
 async fn failed_expansion_discards_earlier_batches_and_requires_new_import(pool: MySqlPool) {
     let server = MockServer::start().await;
-    let api = router(&pool, &server);
+    let api = router(&pool, &server).await;
     let ids: Vec<_> = (1..=201).map(|i| i.to_string()).collect();
     post(
         &server,
@@ -785,7 +785,7 @@ async fn expansion_without_the_requested_seeds_interrupts_before_fetch(pool: MyS
     )
     .await;
     let id = start(&pool, &server, request).await;
-    let job = finished(&router(&pool, &server), id, "interrupted").await;
+    let job = finished(&router(&pool, &server).await, id, "interrupted").await;
     assert_eq!(job["total"], 0);
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

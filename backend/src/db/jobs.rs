@@ -30,13 +30,14 @@ pub(crate) async fn find(pool: &MySqlPool, id: u64) -> Result<Option<Job>, sqlx:
 pub(crate) async fn create_pubmed(
     pool: &MySqlPool,
     params: &impl Serialize,
+    actor: u64,
 ) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query!(
-        "INSERT INTO ingest_jobs (kind, params) VALUES ('pubmed', ?)",
-        sqlx::types::Json(params),
-    )
-    .execute(pool)
-    .await?;
+    let result =
+        sqlx::query("INSERT INTO ingest_jobs (kind, params, started_by) VALUES ('pubmed', ?, ?)")
+            .bind(sqlx::types::Json(params))
+            .bind(actor)
+            .execute(pool)
+            .await?;
     Ok(result.last_insert_id())
 }
 
