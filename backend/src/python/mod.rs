@@ -2,19 +2,21 @@ mod contract;
 
 use std::time::Duration;
 
-use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect::Policy};
+use reqwest::{Client, RequestBuilder, StatusCode, Url, multipart, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use contract::*;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
+const SUMMARY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone)]
 pub struct PythonClient {
     http: Client,
     base: String,
     answer_timeout: Duration,
+    summary_timeout: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -64,17 +66,18 @@ struct ErrorBody {
 
 impl PythonClient {
     pub fn new(base: &str) -> Result<Self, ClientConfigError> {
-        Self::with_timeouts(base, CALL_TIMEOUT, ANSWER_TIMEOUT)
+        Self::with_timeouts(base, CALL_TIMEOUT, ANSWER_TIMEOUT, SUMMARY_TIMEOUT)
     }
 
     pub fn with_timeout(base: &str, timeout: Duration) -> Result<Self, ClientConfigError> {
-        Self::with_timeouts(base, timeout, timeout)
+        Self::with_timeouts(base, timeout, timeout, timeout)
     }
 
     fn with_timeouts(
         base: &str,
         timeout: Duration,
         answer_timeout: Duration,
+        summary_timeout: Duration,
     ) -> Result<Self, ClientConfigError> {
         let base = Url::parse(base).map_err(|_| ClientConfigError::InvalidBase)?;
         if !matches!(base.scheme(), "http" | "https")
@@ -96,6 +99,7 @@ impl PythonClient {
             http,
             base: base.as_str().trim_end_matches('/').to_owned(),
             answer_timeout,
+            summary_timeout,
         })
     }
 
@@ -113,6 +117,29 @@ impl PythonClient {
 
     pub async fn fetch(&self, request: &FetchRequest<'_>) -> Result<FetchResponse, PythonError> {
         self.post("/pubmed/fetch", request).await
+    }
+
+    pub async fn extract_pdf(&self, bytes: Vec<u8>) -> Result<PdfExtraction, PythonError> {
+        let part = multipart::Part::bytes(bytes)
+            .file_name("document.pdf")
+            .mime_str("application/pdf")?;
+        let request = self
+            .http
+            .post(format!("{}/pdf/extract", self.base))
+            .multipart(multipart::Form::new().part("file", part));
+        self.send(request).await
+    }
+
+    pub async fn summarize(
+        &self,
+        body: &SummaryRequest<'_>,
+    ) -> Result<SummaryResponse, PythonError> {
+        let request = self
+            .http
+            .post(format!("{}/summarize", self.base))
+            .timeout(self.summary_timeout)
+            .json(body);
+        self.send(request).await
     }
 
     pub async fn index(&self, request: &IndexRequest) -> Result<IndexResponse, PythonError> {
@@ -173,10 +200,14 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
     #[tokio::test]
-    async fn only_answer_uses_the_extended_deadline() {
+    async fn answer_and_summary_use_extended_deadlines() {
         let server = MockServer::start().await;
         for (endpoint, body) in [
             ("/search", serde_json::json!({"chunks": []})),
+            (
+                "/summarize",
+                serde_json::json!({"document_summary": "Summary", "section_summaries": []}),
+            ),
             (
                 "/answer",
                 serde_json::json!({
@@ -199,14 +230,24 @@ mod tests {
             &server.uri(),
             Duration::from_millis(400),
             Duration::from_secs(5),
+            Duration::from_secs(5),
         )
         .unwrap();
         let request = SearchRequest {
             query: "trial".into(),
             top_k: 8,
         };
-        let (search, answer) = tokio::join!(ai.search(&request), ai.answer("trial"));
+        let summary_request = SummaryRequest {
+            document_id: uuid::Uuid::nil(),
+            sections: vec![],
+        };
+        let (search, answer, summary) = tokio::join!(
+            ai.search(&request),
+            ai.answer("trial"),
+            ai.summarize(&summary_request)
+        );
         assert!(matches!(search, Err(PythonError::Timeout(_))));
         assert!(answer.unwrap().abstained);
+        assert_eq!(summary.unwrap().document_summary, "Summary");
     }
 }

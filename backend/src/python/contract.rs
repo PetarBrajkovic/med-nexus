@@ -55,6 +55,50 @@ pub struct PubmedDocument {
     pub mesh_terms: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PdfExtraction {
+    pub page_count: u32,
+    pub pages: Vec<PdfPage>,
+    pub sections: Vec<PdfSection>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PdfPage {
+    pub page: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PdfSection {
+    pub title: String,
+    pub start_page: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SummaryRequest<'a> {
+    pub document_id: Uuid,
+    pub sections: Vec<SummarySection<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SummarySection<'a> {
+    pub title: String,
+    pub text: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SummaryResponse {
+    pub document_summary: String,
+    pub section_summaries: Vec<SummarySectionResult>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SummarySectionResult {
+    pub title: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct IndexRequest {
     pub documents: Vec<IndexDocument>,

@@ -32,9 +32,9 @@ struct UploadState {
 }
 
 #[derive(Serialize)]
-struct Accepted {
-    job_id: u64,
-    document_id: Uuid,
+pub(crate) struct Accepted {
+    pub job_id: u64,
+    pub document_id: Uuid,
 }
 
 pub fn router(pool: MySqlPool, directory: PathBuf) -> Router {

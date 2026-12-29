@@ -3,6 +3,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 mod imports;
+pub mod pdf_ingest;
 pub mod pdf_upload;
 pub mod python;
 mod routes;
@@ -14,7 +15,7 @@ use sqlx::MySqlPool;
 
 use config::Config;
 
-pub use routes::app;
+pub use routes::{app, app_with_uploads};
 
 #[derive(Clone)]
 pub struct AppState {

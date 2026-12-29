@@ -2,6 +2,8 @@ use serde::Serialize;
 use sqlx::{MySqlConnection, MySqlPool, types::Json};
 use uuid::Uuid;
 
+use super::jobs::Job;
+
 pub(crate) async fn register(
     tx: &mut MySqlConnection,
     document_id: Uuid,
@@ -29,6 +31,113 @@ pub(crate) async fn register(
     Ok(job_id)
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct PdfJob {
+    #[sqlx(flatten)]
+    pub job: Job,
+    pub document_id: Uuid,
+    pub document_status: String,
+    pub file_path: Option<String>,
+    pub error: Option<String>,
+}
+
+macro_rules! pdf_job {
+    ($filter:literal) => {
+        concat!(
+            "SELECT j.id, CAST(j.kind AS CHAR) AS kind,
+    CAST(j.status AS CHAR) AS status, j.total, j.indexed, j.failed, j.skipped,
+    j.started_at, j.finished_at, d.id AS document_id,
+    CAST(d.status AS CHAR) AS document_status, d.file_path, d.error
+    FROM ingest_jobs j JOIN documents d ON d.ingest_job_id = j.id
+    WHERE j.kind = 'pdf' AND d.source = 'pdf'",
+            $filter
+        )
+    };
+}
+
+pub(crate) async fn find_job(
+    conn: &mut MySqlConnection,
+    id: u64,
+    lock: bool,
+) -> Result<Option<PdfJob>, sqlx::Error> {
+    let select = if lock {
+        pdf_job!(" AND j.id = ? FOR UPDATE")
+    } else {
+        pdf_job!(" AND j.id = ?")
+    };
+    sqlx::query_as(select).bind(id).fetch_optional(conn).await
+}
+
+pub(crate) async fn claim(pool: &MySqlPool) -> Result<Option<PdfJob>, sqlx::Error> {
+    let job: Option<PdfJob> =
+        sqlx::query_as(pdf_job!(" AND j.status = 'queued' ORDER BY j.id LIMIT 1"))
+            .fetch_optional(pool)
+            .await?;
+    let Some(job) = job else { return Ok(None) };
+    let claimed = sqlx::query(
+        "UPDATE ingest_jobs SET status = 'running', started_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND kind = 'pdf' AND status = 'queued'",
+    )
+    .bind(job.job.id)
+    .execute(pool)
+    .await?;
+    Ok((claimed.rows_affected() == 1).then_some(job))
+}
+
+pub(crate) async fn requeue(conn: &mut MySqlConnection, job: &PdfJob) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE ingest_jobs SET status = 'queued', started_at = CURRENT_TIMESTAMP,
+             finished_at = NULL, indexed = 0, failed = 0 WHERE id = ?",
+    )
+    .bind(job.job.id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE documents SET status = 'pending', error = NULL WHERE id = ?")
+        .bind(job.document_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn complete(
+    pool: &MySqlPool,
+    job: &PdfJob,
+    outcome: Result<(u32, PdfSummary), &'static str>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let success = outcome.is_ok();
+    let updated = sqlx::query(
+        "UPDATE ingest_jobs SET status = 'completed', indexed = ?, failed = ?,
+             finished_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'running' AND kind = 'pdf'",
+    )
+    .bind(u32::from(success))
+    .bind(u32::from(!success))
+    .bind(job.job.id)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    match outcome {
+        Ok((page_count, summary)) => {
+            replace_summary(&mut tx, &summary).await?;
+            sqlx::query("UPDATE documents SET status = 'indexed', error = NULL, page_count = ? WHERE id = ?")
+                .bind(page_count)
+                .bind(job.document_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Err(code) => {
+            sqlx::query("UPDATE documents SET status = 'failed', error = ? WHERE id = ?")
+                .bind(code)
+                .bind(job.document_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct SectionSummary {
     pub title: String,
@@ -44,17 +153,25 @@ pub struct PdfSummary {
 
 pub async fn save_summary(pool: &MySqlPool, summary: &PdfSummary) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    replace_summary(&mut tx, summary).await?;
+    tx.commit().await
+}
+
+async fn replace_summary(
+    conn: &mut MySqlConnection,
+    summary: &PdfSummary,
+) -> Result<(), sqlx::Error> {
     let updated = sqlx::query("UPDATE documents SET summary = ? WHERE id = ? AND source = 'pdf'")
         .bind(&summary.document_summary)
         .bind(summary.document_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     if updated.rows_affected() == 0 {
         return Err(sqlx::Error::RowNotFound);
     }
     sqlx::query("DELETE FROM section_summaries WHERE document_id = ?")
         .bind(summary.document_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     const SECTIONS_PER_INSERT: usize = 1000;
     for (batch, sections) in summary
@@ -73,10 +190,10 @@ pub async fn save_summary(pool: &MySqlPool, summary: &PdfSummary) -> Result<(), 
                     .push_bind(&section.summary);
             })
             .build()
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
     }
-    tx.commit().await
+    Ok(())
 }
 
 pub async fn find_summary(

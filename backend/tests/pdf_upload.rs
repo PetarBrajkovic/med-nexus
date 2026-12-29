@@ -840,3 +840,422 @@ async fn summaries_preserve_order_and_replace_atomically_on_retry(pool: MySqlPoo
         summary
     );
 }
+
+mod ingest {
+    use super::*;
+    use backend::{
+        AppState, app_with_uploads, config::Config, pdf_ingest::run_worker, python::PythonClient,
+    };
+    use std::{sync::Arc, time::Duration};
+    use tokio::task::JoinHandle;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, method, path},
+    };
+
+    const ORIGINAL: &str = "Example";
+
+    struct Demo {
+        state: AppState,
+        api: Router,
+        ai: MockServer,
+        root: TempDir,
+        file: Vec<u8>,
+    }
+
+    impl Demo {
+        async fn new(pool: MySqlPool) -> Self {
+            let ai = MockServer::start().await;
+            let root = TempDir::new().unwrap();
+            let state = AppState {
+                pool,
+                python: PythonClient::new(&ai.uri()).unwrap(),
+                config: Arc::new(Config {
+                    database_url: String::new(),
+                    python_url: ai.uri(),
+                    bind_address: "127.0.0.1:0".parse().unwrap(),
+                    static_dir: root.path().join("dist"),
+                }),
+            };
+            let api = app_with_uploads(state.clone(), root.path().join("uploads"));
+            let (pdf, offsets) = pdf_objects(
+                "1.4",
+                &[
+                    CATALOG,
+                    "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>",
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R /Resources << /Font << /F1 6 0 R >> >> >>",
+                    CONTENTS,
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                ],
+            );
+            Self {
+                state,
+                api,
+                ai,
+                root,
+                file: classic_xref(pdf, offsets, None),
+            }
+        }
+
+        fn run(&self) -> Worker {
+            Worker(tokio::spawn(run_worker(self.state.clone())))
+        }
+
+        async fn queue(&self) -> (u64, Uuid) {
+            let accepted =
+                upload(self.api.clone(), pdf_part(&self.file), StatusCode::ACCEPTED).await;
+            (
+                accepted["job_id"].as_u64().unwrap(),
+                serde_json::from_value(accepted["document_id"].clone()).unwrap(),
+            )
+        }
+
+        async fn call(&self, method: &str, endpoint: String, expected: StatusCode) -> Value {
+            let req = Request::builder()
+                .method(method)
+                .uri(endpoint)
+                .body(Body::empty())
+                .unwrap();
+            let res = self.api.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), expected);
+            serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap()
+        }
+
+        async fn status(&self, id: u64) -> Value {
+            self.call("GET", format!("/api/imports/{id}"), StatusCode::OK)
+                .await
+        }
+
+        async fn completed(&self, id: u64) -> Value {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let job = self.status(id).await;
+                    match job["status"].as_str().unwrap() {
+                        "completed" => return job,
+                        "queued" | "running" => tokio::time::sleep(Duration::from_millis(25)).await,
+                        other => panic!("unexpected job status: {other}"),
+                    }
+                }
+            })
+            .await
+            .expect("job did not finish")
+        }
+
+        async fn retry(&self, id: u64, expected: StatusCode) -> Value {
+            self.call("POST", format!("/api/imports/{id}/retry"), expected)
+                .await
+        }
+
+        async fn summary(&self, id: Uuid, expected: StatusCode) -> Value {
+            self.call("GET", format!("/api/documents/{id}/summary"), expected)
+                .await
+        }
+
+        async fn mock_extract(&self, response: ResponseTemplate) {
+            let file = self.file.clone();
+            Mock::given(method("POST"))
+                .and(path("/pdf/extract"))
+                .and(move |request: &wiremock::Request| {
+                    let Some(content_type) = request.headers.get("content-type") else { return false };
+                    let Ok(value) = content_type.to_str() else { return false };
+                    let Some(boundary) = value.strip_prefix("multipart/form-data; boundary=") else { return false };
+                    let prefix = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"document.pdf\"\r\nContent-Type: application/pdf\r\n\r\n");
+                    let suffix = format!("\r\n--{boundary}--\r\n");
+                    request.body.strip_prefix(prefix.as_bytes())
+                        .and_then(|bytes| bytes.strip_suffix(suffix.as_bytes())) == Some(file.as_slice())
+                })
+                .respond_with(response).expect(1).mount(&self.ai).await;
+        }
+
+        async fn mock_index(&self, id: Uuid, result: Value) {
+            Mock::given(method("POST"))
+                .and(path("/index"))
+                .and(body_json(json!({"documents":[{"document_id":id,"pages":[
+                    {"page":1,"section":null,"text":""}, {"page":2,"section":null,"text":ORIGINAL}
+                ]}]})))
+                .respond_with(ok(json!({"results":[result]})))
+                .expect(1)
+                .mount(&self.ai)
+                .await;
+        }
+
+        async fn mock_summary(&self, id: Uuid, respond: impl wiremock::Respond + 'static) {
+            Mock::given(method("POST"))
+                .and(path("/summarize"))
+                .and(body_json(
+                    json!({"document_id":id,"sections":[{"title":"Page 2","text":ORIGINAL}]}),
+                ))
+                .respond_with(respond)
+                .expect(1)
+                .mount(&self.ai)
+                .await;
+        }
+    }
+
+    struct Worker(JoinHandle<()>);
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    fn ok(body: Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    fn extraction() -> ResponseTemplate {
+        ok(
+            json!({"page_count":2,"pages":[{"page":1,"text":""},{"page":2,"text":ORIGINAL}],"sections":[]}),
+        )
+    }
+
+    fn indexed(document_id: Uuid) -> Value {
+        json!({"document_id":document_id,"status":"indexed","chunk_count":1})
+    }
+
+    fn summaries() -> Value {
+        json!({"document_summary":"Generated document summary", "section_summaries":[{"title":"Page 2","summary":"Generated page summary"}]})
+    }
+
+    #[sqlx::test]
+    async fn index_and_summary_failures_retry_same_document_then_publish_summary(pool: MySqlPool) {
+        let demo = Demo::new(pool.clone()).await;
+        let (job, id) = demo.queue().await;
+        let queued = demo.status(job).await;
+        assert_eq!(
+            queued,
+            json!({"id":job,"kind":"pdf","status":"queued","total":1,"indexed":0,"failed":0,"skipped":0,
+            "started_at":queued["started_at"],"finished_at":null,"document_id":id,"document_status":"pending","retryable":false,"error":null})
+        );
+        assert!(queued["started_at"].is_string());
+        assert_eq!(
+            demo.retry(job, StatusCode::CONFLICT).await["error"]["code"],
+            "job_running"
+        );
+        demo.mock_extract(extraction()).await;
+        demo.mock_index(
+            id,
+            json!({"document_id":id,"status":"failed","error":"private upstream index detail"}),
+        )
+        .await;
+        let _worker = demo.run();
+        let failed = demo.completed(job).await;
+        assert_eq!(failed["failed"], 1);
+        assert_eq!(failed["document_status"], "failed");
+        assert_eq!(failed["retryable"], true);
+        assert_eq!(failed["error"]["code"], "ai_failure");
+        assert!(!failed.to_string().contains("private upstream"));
+        assert_eq!(demo.ai.received_requests().await.unwrap().len(), 2);
+        demo.ai.verify().await;
+        demo.ai.reset().await;
+
+        demo.mock_extract(extraction()).await;
+        demo.mock_index(id, indexed(id)).await;
+        demo.mock_summary(
+            id,
+            ResponseTemplate::new(503)
+                .set_body_json(json!({"detail":"private upstream Ollama detail"})),
+        )
+        .await;
+        assert_eq!(
+            demo.retry(job, StatusCode::ACCEPTED).await,
+            json!({"job_id":job,"document_id":id})
+        );
+        let failed = demo.completed(job).await;
+        assert_eq!(failed["indexed"], 0);
+        assert_eq!(failed["failed"], 1);
+        assert_eq!(failed["retryable"], true);
+        assert!(!failed.to_string().contains("private upstream"));
+        demo.summary(id, StatusCode::NOT_FOUND).await;
+        demo.ai.verify().await;
+        demo.ai.reset().await;
+
+        demo.mock_extract(extraction()).await;
+        demo.mock_index(id, indexed(id)).await;
+        demo.mock_summary(id, ok(summaries())).await;
+        assert_eq!(
+            demo.retry(job, StatusCode::ACCEPTED).await,
+            json!({"job_id":job,"document_id":id})
+        );
+        let done = demo.completed(job).await;
+        assert_eq!(
+            done,
+            json!({"id":job,"kind":"pdf","status":"completed","total":1,"indexed":1,"failed":0,"skipped":0,
+            "started_at":done["started_at"],"finished_at":done["finished_at"],"document_id":id,"document_status":"indexed","retryable":false,"error":null})
+        );
+        assert!(done["finished_at"].is_string());
+        assert_eq!(
+            demo.retry(job, StatusCode::CONFLICT).await["error"]["code"],
+            "job_not_retryable"
+        );
+        let mut expected = summaries();
+        expected["document_id"] = json!(id);
+        assert_eq!(demo.summary(id, StatusCode::OK).await, expected);
+        let persisted: (Option<u32>, i64) = sqlx::query_as(
+            "SELECT page_count,
+            (SELECT COUNT(*) FROM section_summaries WHERE document_id = documents.id)
+            FROM documents WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(persisted, (Some(2), 1));
+        assert_counts(&pool, 1).await;
+    }
+
+    #[sqlx::test]
+    async fn unreadable_and_missing_files_require_replacement(pool: MySqlPool) {
+        let demo = Demo::new(pool).await;
+        let (unreadable, _) = demo.queue().await;
+        let (missing, id) = demo.queue().await;
+        fs::remove_file(demo.root.path().join("uploads").join(format!("{id}.pdf"))).unwrap();
+        demo.mock_extract(
+            ResponseTemplate::new(422).set_body_json(json!({"detail":"secret file path"})),
+        )
+        .await;
+        let _worker = demo.run();
+        for (id, error) in [
+            (
+                unreadable,
+                json!({"code":"pdf_unreadable","message":"Upload a readable PDF with selectable text. OCR is not supported."}),
+            ),
+            (
+                missing,
+                json!({"code":"pdf_file_missing","message":"The saved PDF is missing. Upload the PDF again."}),
+            ),
+        ] {
+            let done = demo.completed(id).await;
+            assert_eq!(done["failed"], 1);
+            assert_eq!(done["document_status"], "failed");
+            assert_eq!(done["retryable"], false);
+            assert_eq!(done["error"], error);
+            assert_eq!(
+                demo.retry(id, StatusCode::CONFLICT).await["error"]["code"],
+                "job_not_retryable"
+            );
+        }
+        assert_eq!(demo.ai.received_requests().await.unwrap().len(), 1);
+        demo.call("GET", "/api/imports/9999".into(), StatusCode::NOT_FOUND)
+            .await;
+        demo.retry(9999, StatusCode::NOT_FOUND).await;
+    }
+
+    #[sqlx::test]
+    async fn restart_interrupts_running_but_claims_queued_and_pubmed_finishes_independently(
+        pool: MySqlPool,
+    ) {
+        let demo = Demo::new(pool.clone()).await;
+        let (pdf, pdf_id) = demo.queue().await;
+        let (queued, queued_id) = demo.queue().await;
+        demo.mock_extract(extraction()).await;
+        demo.mock_index(pdf_id, indexed(pdf_id)).await;
+        let (entered, mut summarizing) = tokio::sync::mpsc::unbounded_channel();
+        demo.mock_summary(pdf_id, move |_: &wiremock::Request| {
+            entered.send(()).unwrap();
+            ok(summaries()).set_delay(Duration::from_secs(20))
+        })
+        .await;
+        let mut worker = demo.run();
+        tokio::time::timeout(Duration::from_secs(8), summarizing.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let running = demo.status(pdf).await;
+        assert_eq!(running["status"], "running");
+        assert_eq!(running["retryable"], false);
+        assert_eq!(
+            demo.retry(pdf, StatusCode::CONFLICT).await["error"]["code"],
+            "job_running"
+        );
+        demo.summary(pdf_id, StatusCode::NOT_FOUND).await;
+
+        Mock::given(path("/pubmed/resolve"))
+            .and(body_json(json!({"pmids":["42"]})))
+            .respond_with(ok(json!({"pmids":["42"]})))
+            .expect(1)
+            .mount(&demo.ai)
+            .await;
+        Mock::given(path("/pubmed/fetch")).and(body_json(json!({"pmids":["42"]})))
+            .respond_with(ok(json!({"documents":[{"pmid":"42","title":"Literature","abstract":"Abstract evidence","authors":[],"mesh_terms":[]}],"missing":[]})))
+            .expect(1).mount(&demo.ai).await;
+        Mock::given(path("/index")).and(|request: &wiremock::Request| {
+            request.body_json::<Value>().unwrap()["documents"][0]["pages"]
+                == json!([{"page":null,"section":"Abstract","text":"Literature\n\nAbstract evidence"}])
+        }).respond_with(|request: &wiremock::Request| {
+            let value: Value = request.body_json().unwrap();
+            let id = serde_json::from_value(value["documents"][0]["document_id"].clone()).unwrap();
+            ok(json!({"results":[indexed(id)]}))
+        }).expect(1).mount(&demo.ai).await;
+        let req = Request::post("/api/imports/pubmed")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"pmids":["42"]}"#))
+            .unwrap();
+        let response = demo.api.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let accepted: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        let pubmed = accepted["job_id"].as_u64().unwrap();
+        assert_eq!(accepted, json!({"job_id":pubmed}));
+        let done = demo.completed(pubmed).await;
+        assert_eq!(
+            done,
+            json!({"id":pubmed,"kind":"pubmed","status":"completed","total":1,"indexed":1,"failed":0,"skipped":0,
+            "started_at":done["started_at"],"finished_at":done["finished_at"]})
+        );
+        let abstract_id = db::documents::find_by_pmid(&pool, "42")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        demo.summary(abstract_id, StatusCode::NOT_FOUND).await;
+        assert_eq!(demo.status(pdf).await["status"], "running");
+        assert_eq!(demo.ai.received_requests().await.unwrap().len(), 6);
+        demo.ai.verify().await;
+
+        worker.0.abort();
+        assert!((&mut worker.0).await.unwrap_err().is_cancelled());
+        assert_eq!(db::interrupt_running(&pool).await.unwrap(), 1);
+        let interrupted = demo.status(pdf).await;
+        assert_eq!(interrupted["status"], "interrupted");
+        assert_eq!(interrupted["retryable"], true);
+        assert_eq!(interrupted["error"]["code"], "job_interrupted");
+        let saved = demo
+            .root
+            .path()
+            .join("uploads")
+            .join(format!("{pdf_id}.pdf"));
+        fs::remove_file(&saved).unwrap();
+        let missing = demo.status(pdf).await;
+        assert_eq!(missing["retryable"], false);
+        assert_eq!(missing["error"]["code"], "pdf_file_missing");
+        assert_eq!(
+            demo.retry(pdf, StatusCode::CONFLICT).await["error"]["code"],
+            "job_not_retryable"
+        );
+        fs::write(saved, &demo.file).unwrap();
+        assert_eq!(demo.status(queued).await["status"], "queued");
+        demo.ai.reset().await;
+
+        demo.mock_extract(extraction()).await;
+        demo.mock_index(queued_id, indexed(queued_id)).await;
+        demo.mock_summary(queued_id, ok(summaries())).await;
+        let _restarted = demo.run();
+        assert_eq!(demo.completed(queued).await["indexed"], 1);
+        demo.ai.verify().await;
+        demo.ai.reset().await;
+
+        demo.mock_extract(extraction()).await;
+        demo.mock_index(pdf_id, indexed(pdf_id)).await;
+        demo.mock_summary(pdf_id, ok(summaries())).await;
+        assert_eq!(
+            demo.retry(pdf, StatusCode::ACCEPTED).await,
+            json!({"job_id":pdf,"document_id":pdf_id})
+        );
+        assert_eq!(demo.completed(pdf).await["indexed"], 1);
+        demo.summary(pdf_id, StatusCode::OK).await;
+        assert_eq!(demo.status(pubmed).await, done);
+    }
+}

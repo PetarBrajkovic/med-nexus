@@ -1,7 +1,7 @@
 use std::{collections::HashMap, env, sync::Arc};
 
 use anyhow::Context;
-use backend::{AppState, app, config::load_config, db, python::PythonClient};
+use backend::{AppState, app, config::load_config, db, pdf_ingest, python::PythonClient};
 use dotenvy::dotenv;
 use tokio::net::TcpListener;
 use tracing::info;
@@ -38,7 +38,10 @@ async fn main() -> anyhow::Result<()> {
         python,
         config: Arc::new(config),
     };
-    axum::serve(listener, app(state)).await?;
+    let worker = tokio::spawn(pdf_ingest::run_worker(state.clone()));
+    let result = axum::serve(listener, app(state)).await;
+    worker.abort();
+    result?;
     Ok(())
 }
 

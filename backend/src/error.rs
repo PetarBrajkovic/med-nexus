@@ -11,6 +11,8 @@ use crate::python::PythonError;
 pub enum AppError {
     #[error("job already running")]
     JobRunning,
+    #[error("PDF job cannot be retried")]
+    JobNotRetryable,
     #[error("import interrupted without a resolved PMID list")]
     ImportUnresolved,
     #[error("not found")]
@@ -36,6 +38,11 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 "job_running",
                 "This job is already running.",
+            ),
+            Self::JobNotRetryable => (
+                StatusCode::CONFLICT,
+                "job_not_retryable",
+                "This PDF job cannot be retried.",
             ),
             Self::ImportUnresolved => (
                 StatusCode::CONFLICT,
