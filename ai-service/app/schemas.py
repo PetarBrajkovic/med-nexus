@@ -117,6 +117,26 @@ class IndexResponse(BaseModel):
     results: list[IndexResult]
 
 
+class SummarySection(BaseModel):
+    title: NonBlank
+    text: str
+
+
+class SummarizeRequest(BaseModel):
+    document_id: UUID
+    sections: list[SummarySection] = Field(min_length=1)
+
+
+class SectionSummary(BaseModel):
+    title: NonBlank
+    summary: NonBlank
+
+
+class SummarizeResponse(BaseModel):
+    document_summary: NonBlank
+    section_summaries: list[SectionSummary]
+
+
 class SearchRequest(BaseModel):
     query: NonBlank
     top_k: PositiveUInt32
