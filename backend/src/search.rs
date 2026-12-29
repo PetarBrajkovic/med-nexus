@@ -22,6 +22,7 @@ struct Evidence {
     year: Option<u16>,
     text: String,
     section: Option<String>,
+    page: Option<u32>,
     score: f64,
 }
 
@@ -55,6 +56,7 @@ pub(crate) async fn search(
             year: doc.year,
             text: chunk.text,
             section: chunk.section,
+            page: chunk.page,
             score: chunk.score,
         });
     }
