@@ -17,6 +17,8 @@ from app.schemas import (
     ResolveResponse,
     SearchRequest,
     SearchResponse,
+    SummarizeRequest,
+    SummarizeResponse,
 )
 
 CONTRACT = Path(__file__).resolve().parents[2] / "docs" / "api-contract.md"
@@ -30,13 +32,14 @@ DOCUMENT = "6f1c2a9e-3b7d-4c55-9a51-2f0d8e7b1c44"
         ("POST /pubmed/resolve", [ResolveRequest, ResolveRequest, ResolveResponse]),
         ("POST /pubmed/fetch", [FetchRequest, FetchResponse]),
         ("POST /index", [IndexRequest, IndexResponse]),
+        ("POST /summarize", [SummarizeRequest, SummarizeResponse]),
         ("POST /search", [SearchRequest, SearchRequest, SearchResponse]),
     ],
 )
 def test_contract_examples(endpoint, models):
     contract = CONTRACT.read_text(encoding="utf-8")
     section = contract.split(f"### `{endpoint}`\n")[1].split("\n### ")[0]
-    if endpoint in {"POST /index", "POST /search"}:
+    if endpoint in {"POST /index", "POST /search", "POST /summarize"}:
         section = section.replace("6f1c2a9e-...", DOCUMENT)
         section = section.replace("0b7e...", "0b7e0000-0000-4000-8000-000000000000")
     examples = section.split("```json\n")[1:]

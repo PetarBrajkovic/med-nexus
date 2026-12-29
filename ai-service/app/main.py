@@ -28,8 +28,11 @@ from .schemas import (
     ResolveResponse,
     SearchRequest,
     SearchResponse,
+    SummarizeRequest,
+    SummarizeResponse,
 )
 from .search import search
+from .summarization import summarize
 
 logger = logging.getLogger("mednexus")
 
@@ -169,3 +172,8 @@ def search_chunks(body: SearchRequest, request: Request) -> SearchResponse:
 async def answer_question(body: AnswerRequest, request: Request) -> AnswerResponse:
     state = request.app.state
     return await answer(state.store, state.ollama, body, state.answer_cutoff)
+
+
+@app.post("/summarize")
+async def summarize_document(body: SummarizeRequest, request: Request) -> SummarizeResponse:
+    return await summarize(request.app.state.ollama, body)

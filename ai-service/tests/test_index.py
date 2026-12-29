@@ -4,6 +4,8 @@ import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import models
 
+from app.chunking import CHUNK_OVERLAP, CHUNK_SIZE
+from app.embeddings import get_models
 from app.main import app
 
 
@@ -103,3 +105,33 @@ def test_incompatible_collection_is_not_modified(collection):
     info = db.get_collection(name)
     assert info.config.params.vectors["dense"].distance == models.Distance.DOT
     assert "document_id" not in info.payload_schema
+
+
+@pytest.mark.qdrant
+def test_search_returns_overlapping_original_chunks_with_page_provenance(collection):
+    first = "blood " * 350 + "fever " * 50 + "cough " * 60
+    last = "The safety analysis recorded a persistent rash."
+    doc = document(
+        {"page": 1, "section": "Methods", "text": first},
+        {"page": 2, "section": None, "text": ""},
+        {"page": 3, "section": None, "text": last},
+    )
+    with TestClient(app) as client:
+        indexed = client.post("/index", json={"documents": [doc]})
+        assert indexed.status_code == 200
+        assert indexed.json()["results"][0]["chunk_count"] == 3
+        response = client.post("/search", json={"query": "fever blood rash", "top_k": 5})
+        assert response.status_code == 200
+    chunks = sorted(response.json()["chunks"], key=lambda chunk: chunk["chunk_index"])
+    assert [chunk["chunk_index"] for chunk in chunks] == [0, 1, 2]
+    assert [chunk["document_id"] for chunk in chunks] == [doc["document_id"]] * 3
+    assert [(chunk["page"], chunk["section"]) for chunk in chunks] == [
+        (1, "Methods"), (1, "Methods"), (3, None),
+    ]
+    assert [chunk["text"] for chunk in chunks] == [
+        ("blood " * 350 + "fever " * 50).rstrip(), "fever " * 50 + "cough " * 60, last,
+    ]
+    head, tail = chunks[0]["text"], chunks[1]["text"]
+    assert head.split()[-CHUNK_OVERLAP:] == tail.split()[:CHUNK_OVERLAP]
+    tokenizer = get_models().tokenizer
+    assert all(len(tokenizer.encode(c["text"], add_special_tokens=False).ids) <= CHUNK_SIZE for c in chunks)
