@@ -1,7 +1,12 @@
 use std::{collections::HashMap, env, sync::Arc};
 
 use anyhow::Context;
-use backend::{AppState, app, config::load_config, db, pdf_ingest, python::PythonClient};
+use backend::{
+    AppState, app,
+    config::{load_admin_seed, load_config},
+    db, identity, pdf_ingest,
+    python::PythonClient,
+};
 use dotenvy::dotenv;
 use tokio::net::TcpListener;
 use tracing::info;
@@ -14,6 +19,7 @@ async fn main() -> anyhow::Result<()> {
 
     let vars: HashMap<String, String> = env::vars().collect();
     let config = load_config(&vars)?;
+    let admin_seed = load_admin_seed(&vars)?;
 
     let python =
         PythonClient::new(&config.python_url).context("invalid Python client configuration")?;
@@ -25,7 +31,12 @@ async fn main() -> anyhow::Result<()> {
         .context("could not apply database migrations")?;
     info!("database connected and migrated");
 
-    let listener = TcpListener::bind(config.bind_address).await?;
+    identity::seed_admin(&pool, admin_seed)
+        .await
+        .context("could not seed the first admin")?;
+    let listener = TcpListener::bind(config.bind_address)
+        .await
+        .context("could not bind API listener")?;
     let interrupted = db::interrupt_running(&pool)
         .await
         .context("could not recover running ingest jobs")?;
