@@ -1,8 +1,8 @@
 # Batch 015 — S4 browser sessions (plan 015)
 
 Base `7e91c66f59cb3963a685f50c8b7d3a7914fb6852`. #83 `f172dd8` and #84
-`6f878db`, combined at `4b9a053`. No planned exclusions. Two initial workers
-and one independent review dispatched (3 of 6 calls).
+`6f878db`, combined at `4b9a053`. No planned exclusions. Two initial workers,
+one full review, one #83 correction and one focused recheck (5 of 6 calls).
 
 ## Trace and demo
 
@@ -25,7 +25,7 @@ and one independent review dispatched (3 of 6 calls).
 - Isolated MySQL 8.4, `SQLX_OFFLINE=true`: `cargo fmt --check`, `cargo clippy
   --locked --all-targets -- -D warnings`, `cargo test --locked` (113 passed)
   and `cargo build --locked` passed. Includes expiry, demotion, multipart Origin
-  and actor checks. Server errors do not refresh the eight-hour idle timeout.
+  and actor checks.
 - `npm test` (103 passed) and `npm run build` (TypeScript and Vite) passed.
   With README smoke dependencies, pip check and 15 unit checks across
   `scripts/s{1,2,3}-smoke/test*.py` passed. `git diff --check` clean.
@@ -36,3 +36,13 @@ and one independent review dispatched (3 of 6 calls).
   The historical smoke clients now sign in; full S1–S3 scenarios were not rerun.
 - Next: admin actions and deletion (#85/#86), then live S4 verification (#87).
   Audit logging belongs to S5.
+
+## Review correction
+
+Full review of `d20c1a3` found that tower-sessions skipped renewal on 5xx.
+#83 `595334d` renews a validated, still-live session on server errors without
+changing the response body or status. If MySQL cannot renew it, the original
+error remains and no renewal cookie is sent. The existing search outage test
+now checks both the 502 and eight-hour renewal. Integrated fmt, locked Clippy
+and all 28 `cargo test --locked --test http` checks passed after correction.
+Other results above are from `4b9a053`; the browser flow was not repeated.
