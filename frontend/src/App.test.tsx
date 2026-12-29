@@ -74,3 +74,17 @@ it("serves the import form directly at /import without a health request", () => 
     history.replaceState(null, "", "/");
   }
 });
+
+it("serves the PDF upload form directly at /upload without a health request", () => {
+  const request = vi.fn();
+  vi.stubGlobal("fetch", request);
+  history.replaceState(null, "", "/upload");
+  try {
+    render(() => <App />);
+    expect(screen.getByRole("heading", { name: "PDF upload" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Upload PDF" })).toBeTruthy();
+    expect(request).not.toHaveBeenCalled();
+  } finally {
+    history.replaceState(null, "", "/");
+  }
+});

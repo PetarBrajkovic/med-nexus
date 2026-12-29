@@ -3,6 +3,7 @@ import { createSignal } from "solid-js";
 import { AnswerPage } from "./AnswerPage";
 import { ImportPage } from "./ImportPage";
 import { SearchPage } from "./SearchPage";
+import { UploadPage } from "./UploadPage";
 
 type Health = { db: boolean; ai: boolean };
 type Check = "checking" | "failed" | Health;
@@ -80,6 +81,7 @@ const Router = createRouter({
     { path: "/search", component: SearchPage },
     { path: "/answer", component: AnswerPage },
     { path: "/import", component: ImportPage },
+    { path: "/upload", component: UploadPage },
   ],
 });
 
@@ -95,6 +97,7 @@ export function App() {
               <a href="/search">Evidence search</a>
               <a href="/answer">Ask a question</a>
               <a href="/import">PubMed import</a>
+              <a href="/upload">PDF upload</a>
             </nav>
           </header>
           {props.children}

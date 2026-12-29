@@ -1,5 +1,5 @@
-import { createSignal, createUniqueId, onCleanup } from "solid-js";
-import type { PdfUploadResult, UploadFormProps } from "./upload";
+import { createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
+import type { PdfUploadOperation, PdfUploadResult, UploadFormProps } from "./upload";
 import "./upload-form.css";
 
 const maxPdfBytes = 20 * 1024 * 1024;
@@ -8,7 +8,7 @@ type Selection = { file: File } | { message: string };
 type FormState =
   | { kind: "idle" }
   | { kind: "invalid"; message: string }
-  | { kind: "pending" }
+  | { kind: "pending"; message: string }
   | PdfUploadResult;
 
 function selectPdf(files: FileList | null): Selection {
@@ -33,9 +33,18 @@ export function UploadForm(props: UploadFormProps) {
   let picker!: HTMLInputElement;
 
   const isSelecting = (current: FormState) => current.kind === "idle" || current.kind === "invalid";
-  const retryJob = () => {
+  const failure = () => {
     const current = state();
-    return current.kind === "failed" ? current.retryJob : undefined;
+    return current.kind === "failed" ? current : undefined;
+  };
+  const summary = () => {
+    const current = state();
+    return current.kind === "completed" ? current.summary : undefined;
+  };
+  const status = () => {
+    const current = state();
+    if (current.kind === "pending") return current.message;
+    return current.kind === "completed" ? "PDF processing complete." : "";
   };
   const feedback = () => {
     const current = state();
@@ -47,11 +56,15 @@ export function UploadForm(props: UploadFormProps) {
     setView(next);
   }
 
-  async function run(operation: (signal: AbortSignal) => Promise<PdfUploadResult>) {
-    setState({ kind: "pending" });
+  async function run<Input>(operation: PdfUploadOperation<Input>, input: Input) {
+    setState({ kind: "pending", message: "Processing PDF…" });
     const { signal } = controller;
     try {
-      const result = await operation(signal);
+      const result = await operation(input, signal, message => {
+        if (!signal.aborted && current.kind === "pending" && current.message !== message) {
+          setState({ kind: "pending", message });
+        }
+      });
       if (!signal.aborted) setState(result);
     } catch {
       if (!signal.aborted) {
@@ -68,64 +81,79 @@ export function UploadForm(props: UploadFormProps) {
       picker.focus();
       return;
     }
-    void run(signal => props.onSubmit(selection.file, signal));
+    void run(props.onSubmit, selection.file);
   }
 
-  function retry() {
-    if (controller.signal.aborted || current.kind !== "failed" || !current.retryJob) return;
-    const job = current.retryJob;
-    void run(signal => props.onRetry(job, signal));
+  function continueJob(action: "retryJob" | "checkJob") {
+    if (controller.signal.aborted || current.kind !== "failed") return;
+    const job = current[action];
+    if (job) void run(action === "retryJob" ? props.onRetry : props.onCheck, job);
   }
 
   return (
-    <form class="upload-form" onSubmit={event => {
-      event.preventDefault();
-      submit();
-    }} onReset={event => {
-      event.preventDefault();
-      if (current.kind === "pending") return;
-      picker.value = "";
-      setState({ kind: "idle" });
-    }}>
-      <p id={guidanceId}>
-        Uploaded PDFs go into the shared library and are visible to all MedNexus users.
-        Do not upload patient data. Choose one PDF with selectable text, up to 20 MiB.
-        Image-only scans are not supported.
-      </p>
-      <div>
-        <label>
-          PDF file
-          <input ref={picker} name="file" type="file" accept="application/pdf,.pdf"
-            disabled={!isSelecting(state())}
-            aria-invalid={state().kind === "invalid" ? "true" : undefined}
-            aria-describedby={state().kind === "invalid" ? `${guidanceId} ${errorId}` : guidanceId}
-            onChange={event => {
-              if (!isSelecting(current)) return;
-              const files = event.currentTarget.files;
-              if (!files?.length) {
-                setState({ kind: "idle" });
-                return;
-              }
-              const selection = selectPdf(files);
-              setState("message" in selection
-                ? { kind: "invalid", message: selection.message }
-                : { kind: "idle" });
-            }} />
-        </label>
-        <p id={errorId} role="alert" class="error">{feedback()}</p>
-      </div>
-      <div>
-        <div class="upload-form-actions">
-          {isSelecting(state()) && <button type="submit">Upload PDF</button>}
-          {retryJob() && <button type="button" onClick={retry}>Retry PDF processing</button>}
-          <button type="reset" disabled={state().kind === "pending"}>Reset</button>
-        </div>
-        <p role="status">
-          {state().kind === "pending" ? "Processing PDF…" :
-            state().kind === "completed" ? "PDF processing complete." : ""}
+    <>
+      <form class="upload-form" onSubmit={event => {
+        event.preventDefault();
+        submit();
+      }} onReset={event => {
+        event.preventDefault();
+        if (current.kind === "pending") return;
+        picker.value = "";
+        setState({ kind: "idle" });
+      }}>
+        <p id={guidanceId}>
+          Uploaded PDFs go into the shared library and are visible to all MedNexus users.
+          Upload public literature only. Do not upload patient data. Choose one PDF with selectable text, up to 20 MiB.
+          Image-only scans are not supported.
         </p>
-        {state().kind === "pending" && <progress aria-label="PDF processing" />}
-      </div>
-    </form>
+        <div>
+          <label>
+            PDF file
+            <input ref={picker} name="file" type="file" accept="application/pdf,.pdf"
+              disabled={!isSelecting(state())}
+              aria-invalid={state().kind === "invalid" ? "true" : undefined}
+              aria-describedby={state().kind === "invalid" ? `${guidanceId} ${errorId}` : guidanceId}
+              onChange={event => {
+                if (!isSelecting(current)) return;
+                const files = event.currentTarget.files;
+                if (!files?.length) {
+                  setState({ kind: "idle" });
+                  return;
+                }
+                const selection = selectPdf(files);
+                setState("message" in selection
+                  ? { kind: "invalid", message: selection.message }
+                  : { kind: "idle" });
+              }} />
+          </label>
+          <p id={errorId} role="alert" class="error">{feedback()}</p>
+        </div>
+        <div>
+          <div class="upload-form-actions">
+            {isSelecting(state()) && <button type="submit">Upload PDF</button>}
+            {failure()?.retryJob && <button type="button" onClick={() => continueJob("retryJob")}>Retry PDF processing</button>}
+            {failure()?.checkJob && <button type="button" onClick={() => continueJob("checkJob")}>Check status</button>}
+            <button type="reset" disabled={state().kind === "pending"}>Reset</button>
+          </div>
+          <p role="status">{status()}</p>
+          {state().kind === "pending" && <progress aria-label="PDF processing" />}
+        </div>
+      </form>
+      <Show when={summary()}>{value => (
+        <section class="pdf-summaries" aria-label="Generated summaries">
+          <h2>Generated summaries</h2>
+          <p>These AI-generated summaries are not the original source text or evidence.</p>
+          <h3>Document summary</h3>
+          <p class="summary-text">{value().document_summary}</p>
+          <h3>Section and page summaries</h3>
+          <For each={value().section_summaries}>{section => (
+            <div>
+              <h4>{section.title}</h4>
+              <p class="summary-text">{section.summary}</p>
+            </div>
+          )}</For>
+        </section>
+      )}</Show>
+    </>
   );
 }
