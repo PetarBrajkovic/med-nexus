@@ -1,0 +1,21 @@
+.account-field {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.account-form p {
+  margin: 0;
+}
+
+.account-form p:empty {
+  position: absolute;
+}
+
+.account-form [aria-invalid="true"] {
+  border-color: #93231c;
+}
+
+.account-form :focus-visible {
+  outline: 2px solid #00685e;
+  outline-offset: 3px;
+}
