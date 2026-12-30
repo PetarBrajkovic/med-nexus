@@ -237,6 +237,10 @@ fn final_xref(bytes: &[u8]) -> Option<&[u8]> {
     bytes.get(offset..bytes.len() - tail.len() + start)
 }
 
+pub(crate) fn saved_path(directory: &Path, document_id: Uuid) -> PathBuf {
+    directory.join(format!("{document_id}.pdf"))
+}
+
 async fn store(
     pool: sqlx::MySqlPool,
     directory: PathBuf,
@@ -245,7 +249,7 @@ async fn store(
     bytes: Arc<Vec<u8>>,
 ) -> Result<Accepted, AppError> {
     let document_id = Uuid::new_v4();
-    let path = directory.join(format!("{document_id}.pdf"));
+    let path = saved_path(&directory, document_id);
     let stored_path = path.to_str().ok_or(AppError::UploadFailed)?;
     let mut tx = pool.begin().await.map_err(registration_error)?;
     let job_id = db::pdf::register(

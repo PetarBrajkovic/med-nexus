@@ -134,7 +134,7 @@ pub(crate) async fn status(state: &AppState, id: u64) -> Result<Option<PdfStatus
     let Some(job) = job else { return Ok(None) };
     let mut error = job_failure(&job);
     let mut retryable = false;
-    if error.is_some_and(|failure| failure.retryable) {
+    if !job.deleting && error.is_some_and(|failure| failure.retryable) {
         match file_present(&job).await {
             Ok(true) => retryable = true,
             Ok(false) => error = Some(MISSING),
@@ -155,6 +155,9 @@ pub(crate) async fn retry(state: &AppState, id: u64) -> Result<Option<Accepted>,
     let Some(job) = pdf::find_job(&mut tx, id, true).await? else {
         return Ok(None);
     };
+    if job.deleting {
+        return Ok(None);
+    }
     if matches!(job.job.status.as_str(), "queued" | "running") {
         return Err(AppError::JobRunning);
     }

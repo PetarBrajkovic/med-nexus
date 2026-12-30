@@ -13,7 +13,9 @@ use tower_http::{
 };
 use tracing::Level;
 
-use crate::{AppState, answer, auth, db, error::AppError, imports, pdf_ingest, pdf_upload, search};
+use crate::{
+    AppState, admin, answer, auth, db, error::AppError, imports, pdf_ingest, pdf_upload, search,
+};
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -33,7 +35,7 @@ pub fn app_with_uploads(state: AppState, uploads: PathBuf) -> Router {
         .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
         .on_response(DefaultOnResponse::new().level(Level::INFO));
 
-    let upload = pdf_upload::router(uploads);
+    let upload = pdf_upload::router(uploads.clone());
     let api = Router::new()
         .route("/login", post(auth::login))
         .route("/logout", post(auth::logout))
@@ -45,6 +47,7 @@ pub fn app_with_uploads(state: AppState, uploads: PathBuf) -> Router {
         .route("/imports/{id}/retry", post(imports::retry))
         .route("/documents/{id}/summary", get(pdf_ingest::summary))
         .merge(upload)
+        .merge(admin::router(uploads))
         .route_layer(auth::session_layer(&state))
         .route("/register", post(auth::register))
         .route_layer(middleware::from_fn_with_state(
