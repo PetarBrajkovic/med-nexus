@@ -108,6 +108,22 @@ pub async fn find_user(pool: &MySqlPool, id: u64) -> Result<Option<User>, Identi
     )
 }
 
+pub(crate) async fn list_users(pool: &MySqlPool) -> Result<Vec<User>, IdentityError> {
+    Ok(
+        sqlx::query_as("SELECT id, email, role FROM users ORDER BY id")
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
+pub(crate) async fn promote(pool: &MySqlPool, id: u64) -> Result<bool, IdentityError> {
+    let updated = sqlx::query("UPDATE users SET role = 'admin' WHERE id = ? AND role = 'user'")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(updated.rows_affected() != 0 || find_user(pool, id).await?.is_some())
+}
+
 pub async fn seed_admin(
     pool: &MySqlPool,
     credentials: Option<Credentials>,

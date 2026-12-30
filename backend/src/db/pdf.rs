@@ -42,6 +42,7 @@ pub(crate) struct PdfJob {
     pub document_status: String,
     pub file_path: Option<String>,
     pub error: Option<String>,
+    pub deleting: bool,
 }
 
 macro_rules! pdf_job {
@@ -50,7 +51,7 @@ macro_rules! pdf_job {
             "SELECT j.id, CAST(j.kind AS CHAR) AS kind,
     CAST(j.status AS CHAR) AS status, j.total, j.indexed, j.failed, j.skipped,
     j.started_at, j.finished_at, d.id AS document_id,
-    CAST(d.status AS CHAR) AS document_status, d.file_path, d.error
+    CAST(d.status AS CHAR) AS document_status, d.file_path, d.error, d.deleting
     FROM ingest_jobs j JOIN documents d ON d.ingest_job_id = j.id
     WHERE j.kind = 'pdf' AND d.source = 'pdf'",
             $filter
@@ -64,6 +65,10 @@ pub(crate) async fn find_job(
     lock: bool,
 ) -> Result<Option<PdfJob>, sqlx::Error> {
     let select = if lock {
+        sqlx::query("SELECT id FROM ingest_jobs WHERE id = ? FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
         pdf_job!(" AND j.id = ? FOR UPDATE")
     } else {
         pdf_job!(" AND j.id = ?")

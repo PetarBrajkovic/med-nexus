@@ -39,6 +39,8 @@ pub enum PythonError {
     InvalidResponse(#[source] reqwest::Error),
     #[error("invalid answer from Python: {0}")]
     InvalidAnswer(&'static str),
+    #[error("Python document deletion returned {0}")]
+    DeleteRejected(StatusCode),
     #[error("Python call {endpoint} returned {status}")]
     Http {
         endpoint: String,
@@ -144,6 +146,20 @@ impl PythonClient {
 
     pub async fn index(&self, request: &IndexRequest) -> Result<IndexResponse, PythonError> {
         self.post("/index", request).await
+    }
+
+    pub async fn delete_document(&self, id: uuid::Uuid) -> Result<(), PythonError> {
+        let response = self
+            .http
+            .delete(format!("{}/documents/{id}", self.base))
+            .send()
+            .await?;
+        let status = response.status();
+        if status == StatusCode::NO_CONTENT {
+            Ok(())
+        } else {
+            Err(PythonError::DeleteRejected(status))
+        }
     }
 
     pub async fn search(&self, request: &SearchRequest) -> Result<SearchResponse, PythonError> {

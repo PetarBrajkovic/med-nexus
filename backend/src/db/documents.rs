@@ -1,13 +1,25 @@
 use std::collections::HashMap;
 
-use sqlx::{MySqlPool, types::Json};
+use serde::Serialize;
+use sqlx::{MySql, MySqlPool, Type, mysql::MySqlTypeInfo, types::Json};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, sqlx::Encode, sqlx::Decode)]
+#[serde(rename_all = "lowercase")]
 #[sqlx(rename_all = "lowercase")]
 pub enum Source {
     Pubmed,
     Pdf,
+}
+
+impl Type<MySql> for Source {
+    fn type_info() -> MySqlTypeInfo {
+        <str as Type<MySql>>::type_info()
+    }
+
+    fn compatible(ty: &MySqlTypeInfo) -> bool {
+        <str as Type<MySql>>::compatible(ty)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -158,6 +170,7 @@ pub(crate) struct PubmedRow {
     pub id: Uuid,
     pub pmid: String,
     pub indexed: bool,
+    pub deleting: bool,
 }
 
 pub(crate) async fn existing_pubmed(
@@ -165,7 +178,8 @@ pub(crate) async fn existing_pubmed(
     pmids: &[String],
 ) -> Result<Vec<PubmedRow>, sqlx::Error> {
     let mut query = sqlx::QueryBuilder::new(
-        "SELECT id, pmid, status = 'indexed' AS indexed FROM documents WHERE pmid IN (",
+        "SELECT id, pmid, status = 'indexed' AS indexed, deleting
+         FROM documents WHERE pmid IN (",
     );
     let mut list = query.separated(", ");
     for pmid in pmids {
@@ -178,14 +192,12 @@ pub(crate) async fn job_documents(
     pool: &MySqlPool,
     job_id: u64,
 ) -> Result<Vec<PubmedRow>, sqlx::Error> {
-    sqlx::query_as!(
-        PubmedRow,
-        r#"SELECT id AS "id: Uuid", pmid AS "pmid!", status = 'indexed' AS "indexed!: bool"
-           FROM documents
-           WHERE ingest_job_id = ? AND source = 'pubmed' AND pmid IS NOT NULL
-           ORDER BY pmid"#,
-        job_id,
+    sqlx::query_as(
+        "SELECT id, pmid, status = 'indexed' AS indexed, deleting FROM documents
+         WHERE ingest_job_id = ? AND source = 'pubmed' AND pmid IS NOT NULL AND NOT deleting
+         ORDER BY pmid",
     )
+    .bind(job_id)
     .fetch_all(pool)
     .await
 }
@@ -267,4 +279,68 @@ pub(crate) async fn evidence_metadata(
         .fetch_all(pool)
         .await?;
     Ok(rows.into_iter().map(|doc| (doc.id, doc)).collect())
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub(crate) struct DocumentListing {
+    id: Uuid,
+    title: String,
+    source: Source,
+}
+
+pub(crate) async fn list(pool: &MySqlPool) -> Result<Vec<DocumentListing>, sqlx::Error> {
+    sqlx::query_as("SELECT id, title, source FROM documents ORDER BY id")
+        .fetch_all(pool)
+        .await
+}
+
+pub(crate) async fn source(pool: &MySqlPool, id: Uuid) -> Result<Option<Source>, sqlx::Error> {
+    sqlx::query_scalar("SELECT source FROM documents WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub(crate) enum Deletion {
+    Missing,
+    Busy,
+    Ready { file_path: Option<String> },
+}
+
+pub(crate) async fn begin_deletion(pool: &MySqlPool, id: Uuid) -> Result<Deletion, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT CAST(status AS CHAR) FROM ingest_jobs
+         WHERE id = (SELECT ingest_job_id FROM documents WHERE id = ?) FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let target: Option<(Option<String>, bool)> =
+        sqlx::query_as("SELECT file_path, deleting FROM documents WHERE id = ? FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((file_path, deleting)) = target else {
+        return Ok(Deletion::Missing);
+    };
+    if !deleting && matches!(status.as_deref(), Some("queued" | "running")) {
+        return Ok(Deletion::Busy);
+    }
+    if !deleting {
+        sqlx::query("UPDATE documents SET deleting = TRUE WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(Deletion::Ready { file_path })
+}
+
+pub(crate) async fn finish_deletion(pool: &MySqlPool, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM documents WHERE id = ? AND deleting")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }

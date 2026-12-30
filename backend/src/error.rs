@@ -37,6 +37,8 @@ pub enum AppError {
     UploadTooLarge,
     #[error("could not store PDF upload")]
     UploadFailed,
+    #[error("could not delete PDF")]
+    DeleteFile,
     #[error("database failure")]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
@@ -121,6 +123,11 @@ impl IntoResponse for AppError {
                 "internal_error",
                 "An internal error occurred.",
             ),
+            Self::DeleteFile => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "document_file_delete_failed",
+                "The saved PDF could not be removed. Retry document deletion.",
+            ),
             Self::Database(source) => {
                 tracing::error!(?source, "database operation failed");
                 (
@@ -147,7 +154,7 @@ impl IntoResponse for AppError {
                         "ai_rejected",
                         "The AI service rejected the request.",
                     ),
-                    PythonError::Http { .. } => (
+                    PythonError::Http { .. } | PythonError::DeleteRejected(_) => (
                         StatusCode::BAD_GATEWAY,
                         "ai_failure",
                         "The AI service could not complete the request.",

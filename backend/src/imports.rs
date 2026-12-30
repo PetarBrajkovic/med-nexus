@@ -33,7 +33,7 @@ use crate::{
     },
 };
 
-static PUBMED_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static PUBMED_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const BATCH_SIZE: usize = 200;
 
 pub(crate) async fn status(
@@ -221,7 +221,7 @@ async fn run(state: AppState, job_id: u64, request: ImportRequest) -> Result<(),
         let mut work = PendingBatch::new();
         for pmid in batch {
             let previous = match existing.get(pmid) {
-                Some(row) if row.indexed => continue,
+                Some(row) if row.indexed || row.deleting => continue,
                 Some(row) => Some(row.id),
                 None => None,
             };
