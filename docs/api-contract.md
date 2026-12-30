@@ -49,6 +49,7 @@ Python uses FastAPI's default error body with a meaningful HTTP status:
 ```
 
 - `422`: bad input (malformed request, unreadable PDF, unknown PMID)
+- `409`: a document write overlaps an in-flight index batch or deletion
 - `503`: a dependency is down (Ollama, Qdrant, PubMed)
 - `500`: a bug
 
@@ -63,7 +64,9 @@ into its own error type and returns one browser-facing shape:
 |---|---|
 | timed out | `504` |
 | connection refused | `502` |
-| Python `4xx` | `422` |
+| Python `409` on document deletion | `409` (`job_running`) |
+| Python `4xx` on other calls | `422` |
+| Other unexpected status on document deletion | `502` |
 | Python `5xx` | `502` |
 
 ## Ingest flow (Rust drives it)
@@ -178,7 +181,10 @@ by page; `sections` is best-effort and may be empty.
 
 Chunk, embed (dense + sparse) and upsert into Qdrant a batch of documents that
 already have a MySQL row. **Idempotent:** a document's existing points are replaced,
-so indexing the same `document_id` twice never duplicates chunks.
+so indexing the same `document_id` twice never duplicates chunks. The single
+Python process reserves every document ID in a batch until the whole batch
+finishes, even if Rust times out or disconnects. A write overlapping one of
+those IDs (or an active deletion) returns `409`.
 
 Each chunk's Qdrant payload holds `document_id`, `chunk_index`, the **verbatim chunk
 text** (what the evidence panel quotes), and `page`/`section` when known. Titles,
@@ -227,7 +233,9 @@ abstracts skip it is still open on the map. Long-running; see Timeouts.
 ### `DELETE /documents/{document_id}`
 
 Remove all of a document's points from Qdrant. Rust calls this before deleting the
-MySQL row. Returns `204`, including when nothing was there.
+MySQL row. Returns `204`, including when nothing was there. If the ID is
+still reserved, returns `409` without removing any points. Rust retains the
+MySQL row and PDF so the admin can retry deletion.
 
 ### `POST /search`
 

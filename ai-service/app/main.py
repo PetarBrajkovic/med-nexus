@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from collections.abc import Callable
 from contextlib import asynccontextmanager, closing
 from uuid import UUID
 
@@ -46,6 +47,7 @@ async def lifespan(app: FastAPI):
         app.state.ollama = OllamaClient(client)
         store = ChunkStore()
         app.state.store = store
+        app.state.document_writes = set()
         with closing(store.client):
             try:
                 await asyncio.to_thread(store.ensure_collection)
@@ -149,18 +151,45 @@ async def qdrant_unavailable(request: Request, exc: ApiException | IncompatibleC
     return JSONResponse({"detail": "Qdrant unavailable"}, status_code=503)
 
 
-@app.post("/index")
-def index(body: IndexRequest, request: Request) -> IndexResponse:
-    store = request.app.state.store
-    store.ensure_collection()
-    return IndexResponse(results=[index_document(store, doc) for doc in body.documents])
+async def run_document_write[T](request: Request, ids: set[UUID], work: Callable[[], T]) -> T:
+    active: set[UUID] = request.app.state.document_writes
+    if not active.isdisjoint(ids):
+        raise HTTPException(status_code=409, detail="A document write is already in progress")
+
+    def release(done: asyncio.Future[T]):
+        active.difference_update(ids)
+        done.exception()
+
+    finished = asyncio.get_running_loop().run_in_executor(None, work)
+    active.update(ids)
+    finished.add_done_callback(release)
+    return await asyncio.shield(finished)
 
 
-@app.delete("/documents/{document_id}", status_code=204)
-def delete_document(document_id: UUID, request: Request):
+@app.post("/index", responses={409: {"description": "Document write in progress"}})
+async def index(body: IndexRequest, request: Request) -> IndexResponse:
     store = request.app.state.store
-    store.ensure_collection()
-    store.delete(document_id)
+
+    def write_batch():
+        store.ensure_collection()
+        return IndexResponse(results=[index_document(store, doc) for doc in body.documents])
+
+    ids = {doc.document_id for doc in body.documents}
+    return await run_document_write(request, ids, write_batch)
+
+
+@app.delete(
+    "/documents/{document_id}", status_code=204,
+    responses={409: {"description": "Document write in progress"}},
+)
+async def delete_document(document_id: UUID, request: Request):
+    store = request.app.state.store
+
+    def delete_points():
+        store.ensure_collection()
+        store.delete(document_id)
+
+    await run_document_write(request, {document_id}, delete_points)
 
 
 @app.post("/search")

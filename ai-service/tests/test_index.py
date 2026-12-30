@@ -1,14 +1,16 @@
+import asyncio
+from threading import Event
 from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from qdrant_client import models
+from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app.chunking import CHUNK_OVERLAP, CHUNK_SIZE
-from app.embeddings import get_models
+from app.embeddings import ChunkEmbedding, get_models
 from app.main import app
 
 
@@ -35,6 +37,7 @@ def test_offline_startup_and_index():
         response = client.post("/index", json={"documents": [doc]})
         assert response.status_code == 503
         assert response.json() == {"detail": "Qdrant unavailable"}
+        assert client.delete(f"/documents/{doc['document_id']}").status_code == 503
 
 
 @pytest.mark.qdrant
@@ -111,6 +114,55 @@ def test_delete_reports_qdrant_rejection(monkeypatch):
     delete_points.assert_called_once()
     assert response.status_code == 503
     assert response.json() == {"detail": "Qdrant unavailable"}
+
+
+def test_delete_conflicts_for_entire_batch_after_client_timeout(monkeypatch):
+    batch = [document({"text": text}) for text in ["First", "Blocked", "Last"]]
+    ids = [doc["document_id"] for doc in batch]
+    db = QdrantClient(":memory:")
+    monkeypatch.setattr("app.qdrant.QdrantClient", lambda **kwargs: db)
+    monkeypatch.setattr(db, "create_payload_index", Mock())
+    monkeypatch.setattr("app.indexing.chunk_text", lambda text: [text])
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        blocked = asyncio.Event()
+        release = Event()
+
+        def embed(texts):
+            if texts == ["Blocked"]:
+                loop.call_soon_threadsafe(blocked.set)
+                assert release.wait(5)
+            return [ChunkEmbedding([1.0] * 384, models.SparseVector(indices=[1], values=[1.0]))]
+
+        monkeypatch.setattr("app.indexing.embed_chunks", embed)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://ai"
+        ) as client:
+            name = app.state.store.name
+            indexing = asyncio.create_task(client.post("/index", json={"documents": batch}))
+            try:
+                await asyncio.wait_for(blocked.wait(), timeout=5)
+                with pytest.raises(TimeoutError):
+                    async with asyncio.timeout(0):
+                        await asyncio.shield(indexing)
+                assert db.count(name).count == 1
+                for document_id in ids:
+                    response = await client.delete(f"/documents/{document_id}")
+                    assert response.status_code == 409
+                assert db.count(name).count == 1
+                assert (await client.delete(f"/documents/{uuid4()}")).status_code == 204
+            finally:
+                release.set()
+                indexed = await asyncio.wait_for(indexing, timeout=5)
+
+            assert indexed.status_code == 200
+            assert db.count(name).count == len(batch)
+            for document_id in ids:
+                assert (await client.delete(f"/documents/{document_id}")).status_code == 204
+            assert db.count(name).count == 0
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.qdrant
