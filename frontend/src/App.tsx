@@ -4,6 +4,7 @@ import { LoginForm, RegisterForm } from "./AccountForms";
 import { ApiRequestError, requestApi } from "./api";
 import { createSession, Session } from "./session";
 import { SessionApi } from "./session-api";
+import { AdminPage } from "./AdminPage";
 import { AnswerPage } from "./AnswerPage";
 import { ImportPage } from "./ImportPage";
 import { SearchPage } from "./SearchPage";
@@ -79,7 +80,7 @@ function ServiceStatus() {
   );
 }
 
-function ProtectedPage(props: { page: typeof SearchPage; admin?: boolean }) {
+function ProtectedPage(props: { page: typeof SearchPage; adminFeature?: string }) {
   const session = useContext(Session);
   const navigate = useNavigate();
   createEffect(() => session.state().kind, kind => {
@@ -92,8 +93,8 @@ function ProtectedPage(props: { page: typeof SearchPage; admin?: boolean }) {
         {session.state().kind === "checking" && <p role="status">Checking your session…</p>}
       </main>
     }>{user => {
-      if (props.admin && user.role !== "admin") {
-        return <main><h1>Access denied</h1><p>PubMed import requires an admin account.</p></main>;
+      if (props.adminFeature && user.role !== "admin") {
+        return <main><h1>Access denied</h1><p>{props.adminFeature} requires an admin account.</p></main>;
       }
       const request: typeof requestApi = async (path, init) => {
         try {
@@ -184,7 +185,9 @@ function Header() {
           <>
             <a href="/search">Evidence search</a>
             <a href="/answer">Ask a question</a>
-            {user().role === "admin" && <a href="/import">PubMed import</a>}
+            {user().role === "admin" && (
+              <><a href="/import">PubMed import</a><a href="/admin">Administration</a></>
+            )}
             <a href="/upload">PDF upload</a>
           </>
         )}</Show>
@@ -214,7 +217,8 @@ const Router = createRouter({
     { path: "/register", component: () => <AccountPage mode="register" /> },
     { path: "/search", component: () => <ProtectedPage page={SearchPage} /> },
     { path: "/answer", component: () => <ProtectedPage page={AnswerPage} /> },
-    { path: "/import", component: () => <ProtectedPage page={ImportPage} admin /> },
+    { path: "/import", component: () => <ProtectedPage page={ImportPage} adminFeature="PubMed import" /> },
+    { path: "/admin", component: () => <ProtectedPage page={AdminPage} adminFeature="Administration" /> },
     { path: "/upload", component: () => <ProtectedPage page={UploadPage} /> },
   ],
 });
