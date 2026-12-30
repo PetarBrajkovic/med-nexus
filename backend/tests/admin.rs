@@ -201,7 +201,7 @@ async fn deletion_retries_partial_failures_and_preserves_unrelated_evidence(pool
     assert!(listed.contains(&json!({"id":id, "title":"Target.pdf", "source":"pdf"})));
     assert!(listed.contains(&json!({"id":pubmed_id, "title":"PubMed study", "source":"pubmed"})));
 
-    let reply = Arc::new(AtomicU16::new(503));
+    let reply = Arc::new(AtomicU16::new(409));
     let target_indexed = Arc::new(AtomicBool::new(true));
     Mock::given(method("DELETE"))
         .and(path(format!("/documents/{id}")))
@@ -216,7 +216,7 @@ async fn deletion_retries_partial_failures_and_preserves_unrelated_evidence(pool
                 ResponseTemplate::new(status)
             }
         })
-        .expect(4)
+        .expect(5)
         .mount(&python)
         .await;
     Mock::given(method("POST")).and(path("/search"))
@@ -249,7 +249,7 @@ async fn deletion_retries_partial_failures_and_preserves_unrelated_evidence(pool
         assert_eq!(busy["error"]["code"], "job_running");
         assert!(target.path.is_file());
     }
-    set_job_status(&pool, &target, "interrupted").await;
+    set_job_status(&pool, &target, "completed").await;
     assert_eq!(
         python
             .received_requests()
@@ -261,6 +261,17 @@ async fn deletion_retries_partial_failures_and_preserves_unrelated_evidence(pool
         0
     );
 
+    let busy = send(&admin, Method::DELETE, &delete, StatusCode::CONFLICT).await;
+    assert_eq!(busy["error"]["code"], "job_running");
+    assert!(target.path.is_file());
+    assert!(target_indexed.load(Ordering::SeqCst));
+    assert_eq!(
+        send(&admin, Method::GET, "/api/admin/documents", StatusCode::OK).await,
+        documents
+    );
+    send(&reader, Method::POST, &failed_retry, StatusCode::NOT_FOUND).await;
+
+    reply.store(503, Ordering::SeqCst);
     let unavailable = send(&admin, Method::DELETE, &delete, StatusCode::BAD_GATEWAY).await;
     assert_eq!(unavailable["error"]["code"], "ai_failure");
     assert!(target.path.is_file());
@@ -269,7 +280,6 @@ async fn deletion_retries_partial_failures_and_preserves_unrelated_evidence(pool
         find_summary(&pool, id).await.unwrap().unwrap(),
         target.summary
     );
-    send(&reader, Method::POST, &failed_retry, StatusCode::NOT_FOUND).await;
     reply.store(200, Ordering::SeqCst);
     send(&admin, Method::DELETE, &delete, StatusCode::BAD_GATEWAY).await;
     assert!(target.path.is_file());

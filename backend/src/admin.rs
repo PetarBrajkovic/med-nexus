@@ -20,6 +20,7 @@ use crate::{
     identity::{self, Role, User},
     imports::PUBMED_WRITER,
     pdf_upload,
+    python::PythonError,
 };
 
 #[derive(Clone)]
@@ -108,7 +109,14 @@ async fn delete_document(
         }
     };
 
-    state.python.delete_document(id).await?;
+    state
+        .python
+        .delete_document(id)
+        .await
+        .map_err(|error| match error {
+            PythonError::DeleteRejected(StatusCode::CONFLICT) => AppError::JobRunning,
+            other => other.into(),
+        })?;
     if source == Source::Pdf {
         let path = pdf_upload::saved_path(&uploads.0, id);
         if file_path
