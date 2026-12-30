@@ -1,8 +1,8 @@
 # Batch 016 — S4 administration (plan 016)
 
 Base `146e153f25ceae0b5f9fc0dd0f524ed07ee7576f`. #85 `70b50c1` and #86
-`ada8dec`, combined at `3e20a7c`. No planned exclusions. Two initial workers
-and one independent review (3 of 6 calls).
+`ada8dec`, combined at `3e20a7c`. No planned exclusions. Two initial workers,
+one full review, one #85 correction and one focused recheck (5 of 6 calls).
 
 ## Demo and reading order
 
@@ -37,6 +37,20 @@ and one independent review (3 of 6 calls).
   The #85 worker also verified busy-job rejection, Qdrant outage, file failure,
   successful retry and survival of unrelated evidence with live services.
 - Seeded data, not model inference or full upload verification (#87). PubMed
-  writer contention can reject an unrelated deletion until retry. Job state
-  cannot cancel remote indexing that outlives a Rust timeout. No MySQL commit
+  writer contention can reject an unrelated deletion until retry. No MySQL commit
   failure injection. Audit logging belongs to S5.
+
+## Review correction
+
+Review of `2c73a97` found a late-write race after Rust timed out waiting for
+Python. #85 correction `547cd20`, integrated at `3e624f0`, reserves every ID
+in an active indexing batch until executor work finishes (`ai-service/app/main.py`).
+Rust maps a conflicting delete to 409 and keeps the PDF and row for retry.
+Run **one Python service process**: these reservations are not distributed.
+
+The regression returned an early 204 before the fix. The worker held embedding
+past the real 60-second timeout: 409 while busy, then 204 on retry and repeat,
+with no file, row or points left. Worker suites: 225 Python and 116 Rust passed.
+After merging, fmt, locked Clippy and build, `cargo test --locked --test admin`
+(3), `python -m pytest -q tests/test_index.py` with disposable Qdrant (11),
+and the Edge and storage checks above passed again. Frontend unchanged.
