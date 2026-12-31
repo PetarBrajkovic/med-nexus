@@ -354,9 +354,11 @@ this run at your regular MySQL, Qdrant, uploads or Ollama stores.
    Both entries disappear; the failed-login and question events keep the same
    IDs and contents in MySQL. Question details contain only cited document
    IDs. Failed-login details keep the submitted test email **in MySQL only**.
-   **Audit log** exposes only safe event fields in the admin UI and API, with
-   no credentials, email, question, answer or evidence text. Anonymous and
-   reader audit reads return `401` and `403` and show no audit records in Edge.
+   **Audit log** exposes no credentials, email, question, answer or evidence
+   text in the admin UI or API. The runner matches each action, actor and
+   target to the smoke journey rather than trusting the stored values.
+   Anonymous and reader audit reads return `401` and `403` with only the
+   expected error envelope and show no audit records in Edge.
 
 The runner starts and stops only its disposable services; normal services and
 configuration stay untouched. It suppresses raw exception diagnostics to avoid

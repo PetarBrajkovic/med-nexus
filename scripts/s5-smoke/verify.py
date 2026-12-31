@@ -42,6 +42,7 @@ def import_abstract(admin):
     require((job["kind"], job["status"], job["total"], job["indexed"], job["failed"], job["skipped"])
             == ("pubmed", "completed", 1, 1, 0, 0), "The expected PubMed abstract was not indexed")
     print(f"PubMed: PMID {PMID} indexed in {monotonic() - started:.2f}s")
+    return job_id
 
 
 def pdf_answer_panel(page, answer, originals):
@@ -102,11 +103,11 @@ def stored_audit(stack):
         return [row | {"details": json.loads(row["details"])} for row in cursor.fetchall()]
 
 
-def verify_event(rows, action, actor, details, *, target_type=None, target_id=None):
-    matches = [row for row in rows if (row["action"], row["actor_user_id"], row["target_type"], row["target_id"])
-               == (action, actor, target_type, target_id)]
-    require(len(matches) == 1 and matches[0]["details"] == details,
-            f"Expected one {action} event with correlated actor/target and only allowed details")
+def verify_audit_events(rows, events):
+    recorded = {(row["action"], row["actor_user_id"], row["target_type"], row["target_id"]): row["details"]
+                for row in rows}
+    require(len(recorded) == len(rows) and recorded == events,
+            "Stored audit events differ from the smoke actions, actors, targets or allowed details")
 
 
 def verify_retention(before, after):
@@ -115,7 +116,8 @@ def verify_retention(before, after):
             "History deletion removed or changed earlier audit events")
 
 
-def verify_audit_response(body, rows):
+def verify_audit_response(body, rows, events):
+    verify_audit_events(rows, events)
     expected = [{"id": str(row["id"]), "action": row["action"],
                  "actor_user_id": str(row["actor_user_id"]) if row["actor_user_id"] is not None else None,
                  "target_type": row["target_type"], "target_id": row["target_id"],
@@ -124,9 +126,15 @@ def verify_audit_response(body, rows):
             "Admin audit response is incomplete, out of order or exposes unexpected fields")
 
 
-def audit_browser(admin, reader, guest, rows):
-    request(guest, "GET", AUDIT, 401, "unauthorized")
-    request(reader, "GET", AUDIT, 403, "forbidden")
+def deny_audit(page, status, code, message):
+    response = page.request.get(BASE + AUDIT, headers=ORIGIN, timeout=10_000)
+    require(response.status == status and response.json() == {"error": {"code": code, "message": message}},
+            f"Audit denial: expected HTTP {status} with only the {code} error envelope")
+
+
+def audit_browser(admin, reader, guest, rows, events):
+    deny_audit(guest, 401, "unauthorized", "Sign in required.")
+    deny_audit(reader, 403, "forbidden", "Admin role required.")
     guest.goto(BASE + "/audit")
     expect(guest.get_by_role("heading", name="Log in", exact=True)).to_be_visible()
     reader.goto(BASE + "/audit")
@@ -139,7 +147,7 @@ def audit_browser(admin, reader, guest, rows):
     response = incoming.value
     require(response.status == 200, "Admin browser could not read the audit log")
     body = response.json()
-    verify_audit_response(body, rows)
+    verify_audit_response(body, rows, events)
     items = admin.get_by_role("list", name="Audit events").get_by_role("listitem")
     expect(items).to_have_count(len(rows))
     for i, item in enumerate(body["items"]):
@@ -154,7 +162,7 @@ def checks(stack, reader, admin, guest):
     credentials = {"email": "smoke-reader@example.org", "password": secrets.token_hex(24)}
     s4.sign_in(stack, reader, admin, credentials)
     print(f"Identity: reader and admin in isolated sessions, failed login had no cookie ({monotonic() - started:.2f}s)")
-    import_abstract(admin)
+    import_job = import_abstract(admin)
     receipt, started = s3.upload(reader, s3.PDF_NAME)
     expect(reader.get_by_role("region", name="Generated summaries")).to_be_visible(timeout=180_000)
     pdf = receipt["document_id"]
@@ -210,12 +218,19 @@ def checks(stack, reader, admin, guest):
 
     started = monotonic()
     before_history_delete = stored_audit(stack)
-    verify_event(before_history_delete, "login_failed", None, {"email": credentials["email"]})
+    events = {
+        ("registered", reader_id, None, None): {},
+        ("login_failed", None, None, None): {"email": credentials["email"]},
+        ("logged_in", reader_id, None, None): {},
+        ("logged_in", admin_id, None, None): {},
+        ("pubmed_imported", admin_id, "ingest_job", str(import_job)): {},
+        ("pdf_uploaded", reader_id, "document", pdf): {},
+        ("document_deleted", admin_id, "document", pdf): {},
+    }
     for actor, result in ((reader_id, pdf_answer), (admin_id, article_answer)):
         cited = sorted({citation["document_id"] for citation in result["citations"]})
-        verify_event(before_history_delete, "question_asked", actor, {"document_ids": cited})
-    require(all(row["details"] == {} for row in before_history_delete
-                if row["action"] not in {"question_asked", "login_failed"}), "Unexpected stored audit details")
+        events[("question_asked", actor, None, None)] = {"document_ids": cited}
+    verify_audit_events(before_history_delete, events)
     s4.confirm(reader, reader.get_by_role("button", name="Delete history entry"), "DELETE", reader_path,
                "Permanently delete this saved history entry?")
     expect(reader.get_by_role("status").filter(has_text="History entry deleted.")).to_be_visible()
@@ -228,8 +243,8 @@ def checks(stack, reader, admin, guest):
     after = stored_audit(stack)
     verify_retention(before_history_delete, after)
     for actor, item in ((reader_id, reader_item), (admin_id, admin_item)):
-        verify_event(after, "history_deleted", actor, {}, target_type="search_history", target_id=item["id"])
-    audit_browser(admin, reader, guest, after)
+        events[("history_deleted", actor, "search_history", item["id"])] = {}
+    audit_browser(admin, reader, guest, after, events)
     print(f"Audit: both deletes 204; failed login and both questions retained with allowed DB details only; "
           f"anonymous 401, reader 403, admin UI/API expose only safe fields ({monotonic() - started:.2f}s)")
 
