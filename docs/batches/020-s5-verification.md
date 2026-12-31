@@ -2,8 +2,8 @@
 
 Planned row 020, [#93](https://github.com/PetarBrajkovic/med-nexus/issues/93).
 Base `369dcec`, worker `208bd1b`, integration `9a06507`. No exclusions or
-application changes. One initial worker and one independent review at submission
-(2/4 calls); no correction or recheck.
+application changes. Correction `6cf60f4` followed the initial review.
+One worker, one correction, one review and one focused recheck (4/4 calls).
 
 ## Reproduce and inspect
 
@@ -39,3 +39,12 @@ No product defect reproduced. The README covers recovery and the verifier’s
 session and UTC fixes. Live PubMed and cited model output are required. This
 checks immediate retention, not long-term expiry, pagination or concurrency.
 Evaluation follows S5 approval.
+
+## Focused correction
+
+Review found that matching database values alone could miss an email in an
+otherwise permitted audit field. Checking denial codes alone could miss extra
+records in an error response. The verifier now compares events with the actual
+smoke actions and IDs, and checks the entire 401 and 403 bodies. Both negative
+cases are covered. All 7 runner tests and the corrected headed Edge run passed
+(30.43 s including cleanup). Builds and application suites were unchanged.
