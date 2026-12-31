@@ -1,0 +1,8 @@
+/.venv/
+/__pycache__/
+/tests/__pycache__/
+/runs/
+/scratch/
+*.json.tmp
+*.env
+.env*
