@@ -1,5 +1,6 @@
-import { createSignal, For, onCleanup } from "solid-js";
+import { createSignal, onCleanup } from "solid-js";
 import { searchEvidence, type Evidence } from "./search";
+import { EvidenceList } from "./EvidenceList";
 import { ApiRequestError } from "./api";
 import { useSessionApi } from "./session-api";
 
@@ -7,26 +8,6 @@ type SearchState =
   | { kind: "idle" | "loading" }
   | { kind: "results"; query: string; evidence: Evidence[] }
   | { kind: "error"; message: string };
-
-function EvidenceItem(props: { evidence: Evidence }) {
-  const { title, pmid, url, journal, year, section, page, score, text } = props.evidence;
-  const publication = [journal, year].filter(value => value !== null && value !== "").join(" · ");
-  const pubmedUrl = pmid && /^\d+$/.test(pmid) && url === `https://pubmed.ncbi.nlm.nih.gov/${pmid}/`
-    ? url
-    : null;
-
-  return (
-    <li>
-      <h3>{title}</h3>
-      {pmid && <p>{pubmedUrl ? <a href={pubmedUrl}>PMID {pmid}</a> : <>PMID {pmid}</>}</p>}
-      {publication && <p>{publication}</p>}
-      {section && <p>Section: {section}</p>}
-      {page != null && <p>Page {page}</p>}
-      {score != null && <p>Score: {score}</p>}
-      <blockquote>{text}</blockquote>
-    </li>
-  );
-}
 
 function statusMessage(state: SearchState) {
   if (state.kind === "loading") return "Searching for evidence…";
@@ -99,9 +80,7 @@ export function SearchPage() {
       {evidence().length > 0 && (
         <section aria-labelledby="evidence-heading" aria-describedby="submitted-question">
           <h2 id="evidence-heading">Retrieved evidence</h2>
-          <ol class="evidence-list">
-            <For each={evidence()}>{item => <EvidenceItem evidence={item} />}</For>
-          </ol>
+          <EvidenceList evidence={evidence()} />
         </section>
       )}
     </main>
