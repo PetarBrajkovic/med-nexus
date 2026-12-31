@@ -360,3 +360,58 @@ starts the backend with a literal password from `.env` and a Unicode email,
 verifies the credentials through Rust authentication, and then restarts with
 changed process environment values. It keeps the HTTP port occupied so the
 backend cannot serve requests.
+
+## Private history and admin audit (R30 / F12)
+
+A successful `POST /api/search` or `POST /api/answer` saves the request text and
+final browser response for the signed-in owner, including empty searches and
+abstentions. `GET /api/history/{id}` reads that snapshot without re-running the
+request; it is unchanged if a source document is deleted. Admins cannot see or
+delete another user's history. `DELETE /api/history/{id}` removes the owner's
+snapshot, not its audit trail.
+
+`GET /api/audit?page=1&page_size=20` is admin-only. Omitted parameters default to
+`1` and `20`. Page must be a positive integer; page size must be 1–100. Items are
+newest first, with descending numeric ID breaking timestamp ties. `has_more`
+indicates another page; pages past the end are empty.
+
+```json
+{
+  "items": [
+    {"id":"42","action":"history_deleted","actor_user_id":"3","target_type":"search_history","target_id":"7","created_at":"2026-07-01T12:00:00Z"},
+    {"id":"41","action":"login_failed","actor_user_id":null,"target_type":null,"target_id":null,"created_at":"2026-07-01T11:59:00Z"}
+  ],
+  "has_more": false
+}
+```
+
+IDs are strings when present; timestamps are UTC RFC3339. Actor and target
+fields may be `null`. The API never returns audit details, emails, query text,
+or evidence text. It returns the usual JSON error envelope: `400 bad_request`
+for invalid paging, `401 unauthorized` without a session, and `403 forbidden`
+for a non-admin.
+
+Actions are `registered`, `logged_in`, `login_failed`, `logged_out`,
+`pubmed_imported`, `pdf_uploaded`, `question_asked`, `user_promoted`,
+`document_deleted`, and `history_deleted`. Imports and uploads are recorded when
+accepted, not at background completion or retry. `question_asked` is recorded
+for completed answers (including abstentions), with only distinct cited
+**document IDs** in database details; searches only create private snapshots.
+For rejected credentials, the submitted email is kept only in database details
+with a null actor. Passwords and query text never enter the audit log.
+
+If a required snapshot or audit write fails, the API returns a generic `500`
+instead of reporting success. Answers commit the snapshot and audit together;
+registration, promotion, job creation/upload and deletions commit the MySQL
+change and audit together. If the final document deletion transaction fails,
+the row remains marked for deletion and the admin can retry even if the vectors
+or file are already gone. Sign-in requires the audit write before rotating the
+session. Rejected credentials still receive the same generic `401`, and logout
+still revokes the session, if their audit writes fail; those failures are logged
+without sensitive fields.
+
+To demo: sign in as a user, search and ask a question, and reopen the saved
+entries in History. A separate admin session can read Audit, not the user's
+snapshots. Delete a cited document as admin and reopen the user's saved answer;
+the original quote remains. Delete the snapshot as its owner and refresh Audit
+to see the deletion events and the earlier question event.

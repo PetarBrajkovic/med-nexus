@@ -5,7 +5,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use backend::{
-    app,
+    app, audit,
     db::documents::{DocumentStatus, find_by_pmid},
     identity::Role,
 };
@@ -201,10 +201,25 @@ async fn query_counts_missing_and_matches_reordered_results_by_uuid(pool: MySqlP
         let docs=&r.body_json::<Value>().unwrap()["documents"];
         ok(json!({"results":[{"document_id":docs[1]["document_id"],"status":"failed","error":"empty text"},indexed(&docs[0])]}))
     }).expect(1).mount(&server).await;
+    let id = start(&pool, &server, request).await;
+    let job = finished(&router(&pool, &server).await, id, "completed").await;
     assert_eq!(
-        completed(&pool, &server, request).await,
+        json!({"total":job["total"],"indexed":job["indexed"],"failed":job["failed"]}),
         json!({"total":3,"indexed":1,"failed":2})
     );
+    let events = audit::list(&pool, 1, 20).await.unwrap().items;
+    let [event] = events.as_slice() else {
+        panic!("expected one import");
+    };
+    let actor_id = sqlx::query_scalar("SELECT id FROM users WHERE role = 'admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(event.actor_user_id, Some(actor_id));
+    assert_eq!(event.action, "pubmed_imported");
+    assert_eq!(event.target_type.as_deref(), Some("ingest_job"));
+    assert_eq!(event.target_id, Some(id.to_string()));
+    assert_eq!(event.details, json!({}));
     assert_eq!(
         find_by_pmid(&pool, "1").await.unwrap().unwrap().status,
         DocumentStatus::Indexed

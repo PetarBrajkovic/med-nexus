@@ -16,7 +16,13 @@ use laminapdf_syntax::{IndirectHead, ObjRef, Object, Parser, Token};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{AppState, auth::SignedIn, db, error::AppError};
+use crate::{
+    AppState,
+    audit::{self, Event},
+    auth::SignedIn,
+    db,
+    error::AppError,
+};
 
 pub const UPLOADS_DIR: &str = "data/uploads";
 const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
@@ -261,6 +267,7 @@ async fn store(
     )
     .await
     .map_err(registration_error)?;
+    audit::append(&mut *tx, Event::PdfUploaded { actor, document_id }).await?;
     let stored = tokio::task::spawn_blocking(move || write_file(&directory, &path, &bytes))
         .await
         .map_err(|_| AppError::UploadFailed)?;

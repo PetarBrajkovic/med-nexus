@@ -1,7 +1,14 @@
+use axum::{
+    Json,
+    extract::{Query, State, rejection::QueryRejection},
+};
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{MySqlExecutor, MySqlPool};
 use uuid::Uuid;
+
+use crate::{AppState, auth::Admin, error::AppError, routes::Paging};
 
 pub enum Event<'a> {
     Registered {
@@ -157,4 +164,43 @@ pub async fn list(pool: &MySqlPool, page: u32, page_size: u32) -> Result<Page, A
     let has_more = items.len() > page_size;
     items.truncate(page_size);
     Ok(Page { items, has_more })
+}
+
+#[derive(Serialize)]
+struct AuditItem {
+    id: String,
+    action: String,
+    actor_user_id: Option<String>,
+    target_type: Option<String>,
+    target_id: Option<String>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AuditPage {
+    items: Vec<AuditItem>,
+    has_more: bool,
+}
+
+pub(crate) async fn page(
+    Admin(_): Admin,
+    State(state): State<AppState>,
+    query: Result<Query<Paging>, QueryRejection>,
+) -> Result<Json<AuditPage>, AppError> {
+    let (page, page_size) = Paging::resolve(query)?;
+    let Page { items, has_more } = list(&state.pool, page, page_size).await?;
+    Ok(Json(AuditPage {
+        items: items
+            .into_iter()
+            .map(|entry| AuditItem {
+                id: entry.id.to_string(),
+                action: entry.action,
+                actor_user_id: entry.actor_user_id.map(|id| id.to_string()),
+                target_type: entry.target_type,
+                target_id: entry.target_id,
+                created_at: entry.created_at,
+            })
+            .collect(),
+        has_more,
+    }))
 }

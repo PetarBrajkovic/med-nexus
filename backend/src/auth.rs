@@ -17,9 +17,10 @@ use tower_sessions::{
 
 use crate::{
     AppState,
+    audit::{self, Event},
     db::sessions::MysqlSessions,
     error::AppError,
-    identity::{self, Credentials, Role, User},
+    identity::{self, Credentials, IdentityError, Role, User},
 };
 
 const USER_ID: &str = "user_id";
@@ -140,18 +141,36 @@ pub(crate) async fn login(
     session: Session,
     body: Result<Json<CredentialsBody>, JsonRejection>,
 ) -> Result<Json<Profile>, AppError> {
-    let user = identity::authenticate(&state.pool, credentials(body)?).await?;
+    let credentials = credentials(body)?;
+    let email = credentials.email.clone();
+    let user = match identity::authenticate(&state.pool, credentials).await {
+        Ok(user) => user,
+        Err(IdentityError::InvalidCredentials) => {
+            audit_auth_outcome(&state, Event::LoginFailed { email: &email }).await;
+            return Err(IdentityError::InvalidCredentials.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    audit::append(&state.pool, Event::LoggedIn { actor: user.id }).await?;
     session.cycle_id().await?;
     session.insert(USER_ID, user.id).await?;
     Ok(Json(user.into()))
 }
 
 pub(crate) async fn logout(
-    SignedIn(_): SignedIn,
+    SignedIn(user): SignedIn,
+    State(state): State<AppState>,
     session: Session,
 ) -> Result<StatusCode, AppError> {
     session.flush().await?;
+    audit_auth_outcome(&state, Event::LoggedOut { actor: user.id }).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn audit_auth_outcome(state: &AppState, event: Event<'_>) {
+    if let Err(error) = audit::append(&state.pool, event).await {
+        tracing::error!(%error, "could not record authentication outcome");
+    }
 }
 
 pub(crate) async fn me(SignedIn(user): SignedIn) -> Json<Profile> {

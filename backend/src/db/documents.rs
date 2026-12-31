@@ -337,10 +337,13 @@ pub(crate) async fn begin_deletion(pool: &MySqlPool, id: Uuid) -> Result<Deletio
     Ok(Deletion::Ready { file_path })
 }
 
-pub(crate) async fn finish_deletion(pool: &MySqlPool, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM documents WHERE id = ? AND deleting")
+pub(crate) async fn finish_deletion(
+    conn: &mut sqlx::MySqlConnection,
+    id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let deleted = sqlx::query("DELETE FROM documents WHERE id = ? AND deleting")
         .bind(id)
-        .execute(pool)
+        .execute(conn)
         .await?;
-    Ok(())
+    Ok(deleted.rows_affected() != 0)
 }

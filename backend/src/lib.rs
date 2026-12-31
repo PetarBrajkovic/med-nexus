@@ -1,5 +1,6 @@
 mod admin;
 mod answer;
+pub mod audit;
 mod auth;
 pub mod config;
 pub mod db;

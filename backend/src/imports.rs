@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
+    audit::{self, Event},
     auth::{Admin, SignedIn, require_admin},
     db::{
         documents::{self, NewPubmedDocument},
@@ -94,7 +95,17 @@ pub(crate) async fn pubmed(
             "expected PMIDs or a query and limit".into(),
         ));
     }
-    let job_id = jobs::create_pubmed(&state.pool, &request, user.id).await?;
+    let mut tx = state.pool.begin().await?;
+    let job_id = jobs::create_pubmed(&mut tx, &request, user.id).await?;
+    audit::append(
+        &mut *tx,
+        Event::PubmedImported {
+            actor: user.id,
+            job_id,
+        },
+    )
+    .await?;
+    tx.commit().await?;
     launch(state.pool.clone(), job_id, run(state, job_id, request));
     Ok((StatusCode::ACCEPTED, Json(Accepted { job_id })))
 }
@@ -426,9 +437,13 @@ mod tests {
     async fn panic_preserves_progress_and_retries_the_terminal_write(pool: MySqlPool) {
         let actor = sqlx::query("INSERT INTO users (email, password_hash, role) VALUES ('admin@example.org', '', 'admin')")
             .execute(&pool).await.unwrap().last_insert_id();
-        let id = jobs::create_pubmed(&pool, &serde_json::json!({"pmids":["1","2"]}), actor)
-            .await
-            .unwrap();
+        let id = jobs::create_pubmed(
+            &mut pool.acquire().await.unwrap(),
+            &serde_json::json!({"pmids":["1","2"]}),
+            actor,
+        )
+        .await
+        .unwrap();
         jobs::progress(
             &pool,
             id,
