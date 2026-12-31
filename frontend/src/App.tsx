@@ -6,6 +6,7 @@ import { createSession, Session } from "./session";
 import { SessionApi } from "./session-api";
 import { AdminPage } from "./AdminPage";
 import { AnswerPage } from "./AnswerPage";
+import { AuditPage } from "./AuditPage";
 import { HistoryDetailPage, HistoryPage } from "./HistoryPage";
 import { ImportPage } from "./ImportPage";
 import { SearchPage } from "./SearchPage";
@@ -188,7 +189,11 @@ function Header() {
             <a href="/answer">Ask a question</a>
             <a href="/history">Search history</a>
             {user().role === "admin" && (
-              <><a href="/import">PubMed import</a><a href="/admin">Administration</a></>
+              <>
+                <a href="/import">PubMed import</a>
+                <a href="/admin">Administration</a>
+                <a href="/audit">Audit log</a>
+              </>
             )}
             <a href="/upload">PDF upload</a>
           </>
@@ -223,6 +228,7 @@ const Router = createRouter({
     { path: "/history/:id", component: () => <ProtectedPage page={HistoryDetailPage} /> },
     { path: "/import", component: () => <ProtectedPage page={ImportPage} adminFeature="PubMed import" /> },
     { path: "/admin", component: () => <ProtectedPage page={AdminPage} adminFeature="Administration" /> },
+    { path: "/audit", component: () => <ProtectedPage page={AuditPage} adminFeature="The audit log" /> },
     { path: "/upload", component: () => <ProtectedPage page={UploadPage} /> },
   ],
 });
