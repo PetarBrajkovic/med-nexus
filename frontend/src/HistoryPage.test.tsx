@@ -1,9 +1,10 @@
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
-import { flush } from "solid-js";
+import { createRoot, flush } from "solid-js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { AnswerResponse } from "./answer";
 import type { HistoryItem } from "./history";
+import { createSession } from "./session";
 
 const request = vi.fn<typeof fetch>();
 const confirm = vi.fn<typeof window.confirm>();
@@ -251,4 +252,71 @@ it("clears private history on logout and ignores a late snapshot after another u
   expect(screen.getByText("No saved history yet.")).toBeTruthy();
   expect(localStorage.length).toBe(0);
   expect(sessionStorage.length).toBe(0);
+});
+
+it.each(["open", "loading"])("clears a saved entry (%s) when another tab logs out and signs in", async entryState => {
+  let resolveEntry!: (reply: Response) => void;
+  let resolveLogoutCheck!: (reply: Response) => void;
+  const pendingEntry = new Promise<Response>(resolve => { resolveEntry = resolve; });
+  const logoutCheck = new Promise<Response>(resolve => { resolveLogoutCheck = resolve; });
+  const nextEmail = "another@example.org";
+  let clearedBeforeCheck = false;
+  request.mockResolvedValueOnce(identity())
+    .mockReturnValueOnce(entryState === "open" ? Promise.resolve(detail()) : pendingEntry)
+    .mockResolvedValueOnce(identity())
+    .mockResolvedValueOnce(noContent())
+    .mockImplementationOnce(() => {
+      clearedBeforeCheck = request.mock.calls[1][1]?.signal?.aborted === true
+        && !screen.queryByText(answerItem.question)
+        && !screen.queryByRole("region", { name: "Answer and evidence" })
+        && !screen.queryByText("reader@example.org");
+      return logoutCheck;
+    })
+    .mockResolvedValueOnce(identity(nextEmail))
+    .mockResolvedValueOnce(identity(nextEmail))
+    .mockResolvedValueOnce(failure(404));
+  open(`/history/${answerItem.id}`);
+  if (entryState === "open") {
+    await screen.findByRole("heading", { name: document.title });
+    expect(screen.getByRole("region", { name: "Answer and evidence" }).textContent).toContain(answer.answer);
+  } else {
+    await vi.waitFor(() => expect(request.mock.calls[1]?.[0]).toBe(answerPath));
+  }
+  const otherTab = createRoot(dispose => ({ dispose, session: createSession() }));
+  try {
+    await vi.waitFor(() => expect(otherTab.session.identity()?.email).toBe("reader@example.org"));
+    await otherTab.session.signOut();
+    await screen.findByText(/Checking your session/);
+    await vi.waitFor(() => expect(request.mock.calls[4]?.[0]).toBe("/api/me"));
+    const logoutCheckSignal = request.mock.calls[4][1]?.signal;
+    expect(clearedBeforeCheck).toBe(true);
+
+    await otherTab.session.submit("login", { email: nextEmail, password: "example phrase" });
+    await screen.findByText("This history entry is not available. It may have been deleted.");
+    expect(logoutCheckSignal?.aborted).toBe(true);
+    expect(screen.getByText(nextEmail)).toBeTruthy();
+    expect(calls()).toEqual([
+      ["GET", "/api/me"], ["GET", answerPath], ["GET", "/api/me"], ["POST", "/api/logout"],
+      ["GET", "/api/me"], ["POST", "/api/login"], ["GET", "/api/me"], ["GET", answerPath],
+    ]);
+
+    const staleIdentity = identity();
+    const decodedIdentity = vi.spyOn(staleIdentity, "json");
+    resolveLogoutCheck(staleIdentity);
+    const staleEntry = detail();
+    const decodedEntry = vi.spyOn(staleEntry, "json");
+    resolveEntry(staleEntry);
+    await vi.waitFor(() => {
+      expect(decodedIdentity).toHaveBeenCalled();
+      if (entryState === "loading") expect(decodedEntry).toHaveBeenCalled();
+    });
+    await decodedIdentity.mock.results[0].value;
+    await decodedEntry.mock.results[0]?.value;
+    flush();
+    expect(screen.getByText(nextEmail)).toBeTruthy();
+    expect(screen.queryByText(answerItem.question)).toBeNull();
+    expect(screen.queryByRole("region", { name: "Answer and evidence" })).toBeNull();
+  } finally {
+    otherTab.dispose();
+  }
 });

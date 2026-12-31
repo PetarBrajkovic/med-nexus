@@ -1,4 +1,4 @@
-import { createContext, createSignal, onCleanup } from "solid-js";
+import { createContext, createSignal, flush, onCleanup } from "solid-js";
 import { ApiRequestError } from "./api";
 import { login, logout, readSession, register, type AccountCredentials, type Identity } from "./auth";
 
@@ -14,11 +14,19 @@ function unauthorized(error: unknown) {
 
 export function createSession() {
   const [state, setState] = createSignal<SessionState>({ kind: "checking" });
-  const controller = new AbortController();
+  let channel: BroadcastChannel | undefined = new BroadcastChannel("mednexus:session");
+  let restoring: AbortController | undefined;
   let mutating = false;
-  onCleanup(() => controller.abort());
+  onCleanup(() => {
+    restoring?.abort();
+    channel?.close();
+    channel = undefined;
+  });
 
   async function restore() {
+    restoring?.abort();
+    const controller = new AbortController();
+    restoring = controller;
     try {
       const identity = await readSession(AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]));
       if (!controller.signal.aborted) setState({ kind: "signed-in", identity });
@@ -31,7 +39,15 @@ export function createSession() {
           ? error.message : "Could not check your session.";
         setState({ kind: "unavailable", message });
       }
+    } finally {
+      if (restoring === controller) restoring = undefined;
     }
+  }
+
+  function sessionChanged(next: SessionState) {
+    restoring?.abort();
+    setState(next);
+    channel?.postMessage(null);
   }
 
   function identity() {
@@ -50,7 +66,7 @@ export function createSession() {
     mutating = true;
     try {
       if (mode === "login") {
-        setState({ kind: "signed-in", identity: await login(credentials) });
+        sessionChanged({ kind: "signed-in", identity: await login(credentials) });
       } else {
         await register(credentials);
         setState({ kind: "guest", notice: "Account created. Log in to continue." });
@@ -70,14 +86,16 @@ export function createSession() {
     } finally {
       mutating = false;
     }
-    setState({ kind: "guest" });
+    sessionChanged({ kind: "guest" });
   }
 
   function retryRestore() {
     setState({ kind: "checking" });
+    flush();
     void restore();
   }
 
+  channel.onmessage = retryRestore;
   void restore();
   return { state, identity, retryRestore, expire, submit, signOut };
 }
