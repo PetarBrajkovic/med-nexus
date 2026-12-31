@@ -121,3 +121,5 @@ input, select, textarea {
   border-inline-start: 0.2rem solid #8294a1;
   white-space: pre-wrap;
 }
+
+.history-back { color: #00685e; }

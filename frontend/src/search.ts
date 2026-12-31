@@ -28,6 +28,13 @@ function isEvidence(value: unknown): value is Evidence {
     && (value.score == null || Number.isFinite(value.score));
 }
 
+export function parseSearchResults(body: unknown): Evidence[] {
+  if (!isRecord(body) || !Array.isArray(body.results) || !body.results.every(isEvidence)) {
+    throw new Error("Invalid search results");
+  }
+  return body.results;
+}
+
 export async function searchEvidence(request: typeof requestApi, query: string, signal: AbortSignal): Promise<Evidence[]> {
   const response = await request("search", {
     method: "POST",
@@ -35,9 +42,5 @@ export async function searchEvidence(request: typeof requestApi, query: string, 
     body: JSON.stringify({ query, top_k: 8 }),
     signal: AbortSignal.any([signal, AbortSignal.timeout(65_000)]),
   });
-  const body: unknown = await response.json();
-  if (!isRecord(body) || !Array.isArray(body.results) || !body.results.every(isEvidence)) {
-    throw new Error("Invalid search results");
-  }
-  return body.results;
+  return parseSearchResults(await response.json());
 }

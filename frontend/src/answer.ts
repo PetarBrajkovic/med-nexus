@@ -78,6 +78,11 @@ function isAnswer(value: unknown): value is AnswerResponse {
     && value.key_findings.every(isFinding) && value.citations.every(isCitation);
 }
 
+export function parseAnswer(body: unknown): AnswerResponse {
+  if (!isAnswer(body)) throw new Error("Invalid answer response");
+  return body;
+}
+
 export async function requestAnswer(request: typeof requestApi, question: string, pageSignal: AbortSignal): Promise<AnswerResponse> {
   const deadline = AbortSignal.timeout(ANSWER_DEADLINE_MS);
   const signal = AbortSignal.any([pageSignal, deadline]);
@@ -90,8 +95,7 @@ export async function requestAnswer(request: typeof requestApi, question: string
     });
     const body: unknown = await response.json();
     signal.throwIfAborted();
-    if (!isAnswer(body)) throw new Error("Invalid answer response");
-    return body;
+    return parseAnswer(body);
   } catch (error) {
     if (deadline.aborted) throw new AnswerRequestError("The answer request timed out. Try again.");
     throw error;
