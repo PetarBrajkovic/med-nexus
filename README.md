@@ -302,6 +302,100 @@ The focused Rust command `cargo test --locked --test identity --test http --test
 passed 38 tests with `SQLX_OFFLINE=true` and a separate disposable MySQL instance.
 No product defect reproduced in the covered cases.
 
+## S5 browser smoke: private history and audit retention
+
+Run [#93](https://github.com/PetarBrajkovic/med-nexus/issues/93) from the repo
+root in Windows Git Bash with the [S4 prerequisites](#s4-browser-smoke-sessions-roles-and-cross-store-deletion).
+Use the native services, Edge, cached `medgemma2:e4b-q4_K_M` and the locally
+configured Windows User `NCBI_EMAIL`. The run uses generated accounts, one
+public PubMed abstract (PMID `10808977`) and the fictional S3 Cedar Trail PDF.
+Leave `13306`, `16633`, `16634`, `18106`, `13106` and `21434` free. Never point
+this run at your regular MySQL, Qdrant, uploads or Ollama stores.
+
+```bash
+(
+  set -euo pipefail
+  export PYTHONDONTWRITEBYTECODE=1
+  scratch=$(mktemp -d)
+  printf 'S5 setup scratch: %s\n' "$scratch"
+  rust_target=$(cygpath -am "$scratch/rust-target")
+  (cd frontend && npm ci && npm test && npm run build)
+  (cd backend && SQLX_OFFLINE=true cargo build --locked --target-dir "$rust_target")
+  py -3.14 -m venv "$scratch/venv"
+  pyexe="$scratch/venv/Scripts/python.exe"
+  "$pyexe" -m pip install --only-binary=:all: -r ai-service/requirements.txt \
+    playwright==1.66.1 PyMySQL==1.2.4 pywin32==312 psutil==7.2.2
+  "$pyexe" -m pip check
+  "$pyexe" -u scripts/s5-smoke/test_verify.py -v
+  "$pyexe" -u scripts/s5-smoke/verify.py --headed \
+    --mysql-bin 'C:/Program Files/MySQL/MySQL Server 8.4/bin' \
+    --qdrant 'C:/Aplikacije/qdrant-x86_64-pc-windows-msvc/qdrant.exe' \
+    --backend "$rust_target/debug/backend.exe" \
+    --ollama "$(cygpath -am "$LOCALAPPDATA/Programs/Ollama/ollama.exe")" \
+    --model-cache "$(cygpath -am "$HOME/.ollama/models")"
+)
+```
+
+1. In separate Edge sessions, register the reader, reject a wrong password,
+   then sign in as reader and as seeded admin. The admin imports the PMID and
+   the reader uploads the PDF. Ask one supported question per source. Follow
+   the PubMed answer's evidence markers and check its canonical source link;
+   the PDF answer's marker must focus the original Page 3 passage.
+2. In **Search history**, each person sees only their own saved answer. Direct
+   GET list/detail checks compare the saved response to the original. Both
+   cookie-bearing cross-owner GET and DELETE requests return `404`, including
+   the admin against the reader's row. The foreign browser route shows no
+   question, evidence or delete control; the owners' snapshots remain intact.
+3. As admin, delete the PDF from the shared knowledge base. Verify its MySQL
+   document and sections, upload file and Qdrant points are gone, while the
+   PubMed document remains. As reader, reopen the saved result and click its
+   marker again: the same response, original quote and page still appear.
+4. Delete the reader's saved result in the browser and the admin's via the API.
+   Both entries disappear; the failed-login and question events keep the same
+   IDs and contents in MySQL. Question details contain only cited document
+   IDs. Failed-login details keep the submitted test email **in MySQL only**.
+   **Audit log** exposes only safe event fields in the admin UI and API, with
+   no credentials, email, question, answer or evidence text. Anonymous and
+   reader audit reads return `401` and `403` and show no audit records in Edge.
+
+The runner starts and stops only its disposable services; normal services and
+configuration stay untouched. It suppresses raw exception diagnostics to avoid
+printing form contents, cookies or query bodies. Do not enable raw browser or
+HTTP traces. Exit zero requires acceptance and cleanup. If startup, PubMed,
+generation or a check fails, let teardown finish, confirm the smoke listeners
+are closed, then rerun from a fresh stack after resolving the failure. Follow
+[S1 cleanup guidance](docs/s1-smoke.md#isolation-and-cleanup) if stores are
+retained. Remove the printed setup scratch separately after all commands exit.
+This is a two-account, two-source smoke, not an audit pagination, concurrent
+session, retention-duration or outage-injection test.
+
+### Recorded live run for #93
+
+Headed Edge 159.0.4402.78 with disposable MySQL, Qdrant, Python, Rust and
+Ollama. The final run exited `0` in 31.30 s, including startup and cleanup.
+
+| Check | Result |
+| --- | --- |
+| Separate sessions | Registration `201`; wrong password `401` with no cookie; reader and admin logins `200` on distinct sessions (1.44 s total) |
+| Import, upload and answers | PubMed indexed in 3.42 s; PDF indexed and summary saved in 6.48 s; cited answers `200` in 6.10 s and 1.96 s respectively |
+| Private history | Two owner-only lists and exact detail snapshots; both directions of foreign GET and DELETE returned `404` without changing the snapshots (0.24 s) |
+| Saved evidence after source deletion | Document deletion `204`; MySQL, disk and Qdrant verified; reader reopened the exact Page 3 quote (0.19 s total) |
+| History deletion and audit | Both owner deletes `204`; failed login and both question events retained; redacted admin API and UI verified; anonymous `401` and reader `403` (0.19 s) |
+| Cleanup | Process jobs drained, disposable stores removed and all smoke listeners closed; normal services untouched |
+
+Five S5 runner tests, 129 frontend tests, both builds and `pip check` passed.
+The focused Rust command `cargo test --locked --test history --test audit`
+passed nine tests with `SQLX_OFFLINE=true` and separate disposable MySQL.
+
+**Recovery.** Earlier attempts cleaned up before retry. The verifier was fixed
+first to poll the import with the admin browser session and then to compare
+MySQL audit timestamps in UTC, as used by the API. No live check was relaxed.
+
+**Application defects.** None reproduced in the covered cases. The smoke
+depends on live PubMed and a local model producing cited answers; an upstream
+failure or abstention in either supported case fails the run rather than
+substituting data or an answer.
+
 ## Roadmap
 
 | Checkpoint | Status |
