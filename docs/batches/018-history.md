@@ -43,3 +43,17 @@ In Edge, a separate reader session saw no entries and got 404 for GET and
 DELETE on the admin's ID. The admin opened `/history`, selected the question,
 saw the saved quote without the AI service running and confirmed deletion.
 GET then returned 404 and MySQL had zero history rows. Test services stopped.
+
+## Review correction
+
+Review of `15cc9a9` blocked #90: tab one still showed a private passage after
+tab two logged out and signed in as a different account. Reproduced in Edge.
+Correction `d76dba3` sends a data-free BroadcastChannel notification on login
+and logout. `frontend/src/session.ts` clears protected views before refreshing
+identity. Repeated the switch in two Edge tabs sharing cookies: the first tab
+showed the new identity without the prior question or quote. Switching back,
+reopening and deleting passed, as did the original cross-owner API checks.
+Frontend tests now 121 passed, including open and pending history regressions;
+type check, production build and diff check passed. Rust unchanged (123 passed).
+Dispatch including focused recheck: three initial workers, one #90 correction,
+one full review and one recheck (6/8). No other findings.
