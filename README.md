@@ -208,6 +208,100 @@ Four smoke unit tests and 81 frontend tests passed; the frontend and Rust
 builds and Python dependency check passed. No product defect reproduced in
 these cases.
 
+## S4 browser smoke: sessions, roles and cross-store deletion
+
+Run [#87](https://github.com/PetarBrajkovic/med-nexus/issues/87) in Windows Git
+Bash with the S2 prerequisites above: Edge, native services, cached
+`medgemma2:e4b-q4_K_M`, and a privately configured Windows User `NCBI_EMAIL`.
+The run uses one public PubMed abstract and a generated fictional PDF, not
+patient data. Leave `13306`, `16633`, `16634`, `18106`, `13106` and `21434`
+free. Do not stop your normal services or point the smoke at existing stores.
+
+From the repo root (adjust executable paths if needed):
+
+```bash
+(
+  set -euo pipefail
+  export PYTHONDONTWRITEBYTECODE=1
+  scratch=$(mktemp -d)
+  printf 'S4 setup scratch: %s\n' "$scratch"
+  rust_target=$(cygpath -am "$scratch/rust-target")
+  (cd frontend && npm ci && npm test && npm run build)
+  (cd backend && SQLX_OFFLINE=true cargo build --locked --target-dir "$rust_target")
+  py -3.14 -m venv "$scratch/venv"
+  pyexe="$scratch/venv/Scripts/python.exe"
+  "$pyexe" -m pip install --only-binary=:all: -r ai-service/requirements.txt \
+    playwright==1.66.1 PyMySQL==1.2.4 pywin32==312 psutil==7.2.2
+  "$pyexe" -m pip check
+  "$pyexe" -u scripts/s4-smoke/test_verify.py -v
+  "$pyexe" -u scripts/s4-smoke/verify.py --headed \
+    --mysql-bin 'C:/Program Files/MySQL/MySQL Server 8.4/bin' \
+    --qdrant 'C:/Aplikacije/qdrant-x86_64-pc-windows-msvc/qdrant.exe' \
+    --backend "$rust_target/debug/backend.exe" \
+    --ollama "$(cygpath -am "$LOCALAPPDATA/Programs/Ollama/ollama.exe")" \
+    --model-cache "$(cygpath -am "$HOME/.ollama/models")"
+)
+```
+
+**What to watch in Edge and the smoke output:**
+
+1. One browser context registers a reader, gets `401` for a wrong password,
+   then signs in and uploads the PDF. A separate context signs in as the seeded
+   admin and finds the reader's verbatim Page 3 quote in **Evidence search**.
+   The admin can read the same generated summary as MySQL stores.
+2. The reader sees **Access denied** on **PubMed import** and **Administration**.
+   Cookie-bearing API checks distinguish `403 forbidden` from `403 untrusted_origin`:
+   import, promotion and deletion must not change users, jobs, document rows,
+   section summaries, disk uploads or Qdrant points. A foreign-origin PDF upload
+   and logout also fail; foreign writes leave the session unchanged. The seeded
+   admin then imports PMID `21645374` from PubMed and the reader cannot poll its job.
+3. The admin confirms **Promote to admin**. The reader's very next `/api/me`
+   reads `admin` using the same cookie and MySQL session. Reload to see the
+   admin UI. After **Log out**, both the browser cookie and MySQL session row
+   are gone. An independent client sends the old cookie to `/api/me` and to
+   DELETE the still-present PDF; both return `401` with no change to the library.
+4. The seeded admin remains signed in and confirms **Delete document** for that
+   PDF. Check that precisely the PDF's MySQL row and sections, original file
+   and Qdrant chunks disappear. The unrelated PubMed row and chunks are unchanged,
+   and a new search still returns verbatim evidence from the abstract.
+
+The runner reuses S1/S2's owned loopback processes, Qdrant relay and Windows Job
+Object cleanup. A fresh schema, Qdrant collection, uploads directory and copy of
+one cached Ollama model live in a separate runner workspace. The browser uses
+real sessions and the API probes use only disposable credentials; no response
+is mocked. Do not enable raw traces, dump cookies, or print environment values.
+Exit zero requires both acceptance and cleanup. On failure, the runner still
+closes Edge and drains its service jobs. Follow the
+[S1 cleanup guidance](docs/s1-smoke.md#isolation-and-cleanup) if a workspace
+is retained. Once the runner has exited, remove the printed setup scratch
+separately. No normal services need restarting. If PubMed is unavailable, the
+smoke cannot pass; retry only after service and cleanup are confirmed.
+
+**Limits.** The smoke uses one supported text PDF and one PMID. It checks a
+foreign `Origin` at the server with cookies attached, not browser CORS policy.
+It does not inject failures during deletion or measure idle expiry, concurrent
+writes, or a general security hardening matrix. Timings are local demo timings,
+not performance targets.
+
+### Recorded live run for #87
+
+Headed Edge 159.0.4402.78 against disposable MySQL, Qdrant, Python, Rust and
+Ollama. The final run exited `0` in 24.68 s including startup and cleanup.
+
+| Check | Result |
+| --- | --- |
+| Registration and login | `201` in 0.39 s; wrong password `401` in 0.28 s; reader and admin sign-ins `200` in 0.29 s each |
+| Shared PDF | Upload `202` in 0.03 s; admin readback and verbatim search evidence verified 7.94 s after submission |
+| Denials and admin import | All eight denied writes `403` in under 0.01 s each without domain-store changes; admin imported one abstract in 3.44 s |
+| Promotion and revocation | Promote `204` in 0.04 s; next profile was admin on the same cookie; logout `204` in 0.02 s; both old-cookie replays `401` in 0.04 s total |
+| Deletion | `204` in 0.05 s; MySQL, disk and Qdrant verified; preserved abstract returned by search in 0.59 s |
+| Cleanup | Process jobs drained, disposable stores removed, no smoke listeners left |
+
+Five S4 runner tests, 111 frontend tests, both builds and `pip check` passed.
+The focused Rust command `cargo test --locked --test identity --test http --test admin`
+passed 38 tests with `SQLX_OFFLINE=true` and a separate disposable MySQL instance.
+No product defect reproduced in the covered cases.
+
 ## Roadmap
 
 | Checkpoint | Status |
