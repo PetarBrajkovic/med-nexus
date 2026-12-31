@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
+    audit::{self, Event},
     auth::Admin,
     db::documents::{self, Deletion, DocumentListing, Source},
     error::AppError,
@@ -61,12 +62,12 @@ async fn users(Admin(_): Admin, State(state): State<AppState>) -> Result<Json<Us
 }
 
 async fn promote(
-    Admin(_): Admin,
+    Admin(user): Admin,
     State(state): State<AppState>,
     path: Result<Path<u64>, PathRejection>,
 ) -> Result<StatusCode, AppError> {
     let Path(id) = path.map_err(|error| AppError::BadRequest(error.to_string()))?;
-    if !identity::promote(&state.pool, id).await? {
+    if !identity::promote(&state.pool, user.id, id).await? {
         return Err(AppError::NotFound);
     }
     Ok(StatusCode::NO_CONTENT)
@@ -87,7 +88,7 @@ async fn list_documents(
 }
 
 async fn delete_document(
-    Admin(_): Admin,
+    Admin(user): Admin,
     State(state): State<AppState>,
     Extension(uploads): Extension<UploadDirectory>,
     path: Result<Path<Uuid>, PathRejection>,
@@ -133,6 +134,17 @@ async fn delete_document(
             return Err(AppError::DeleteFile);
         }
     }
-    documents::finish_deletion(&state.pool, id).await?;
+    let mut tx = state.pool.begin().await?;
+    if documents::finish_deletion(&mut tx, id).await? {
+        audit::append(
+            &mut *tx,
+            Event::DocumentDeleted {
+                actor: user.id,
+                document_id: id,
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

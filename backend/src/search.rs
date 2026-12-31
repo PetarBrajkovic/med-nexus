@@ -5,7 +5,14 @@ use axum::{
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{AppState, auth::SignedIn, db::documents, error::AppError, python::SearchRequest};
+use crate::{
+    AppState,
+    auth::SignedIn,
+    db::documents,
+    error::AppError,
+    history::{self, HistoryKind},
+    python::SearchRequest,
+};
 
 #[derive(Serialize)]
 pub(crate) struct SearchResults {
@@ -27,7 +34,7 @@ struct Evidence {
 }
 
 pub(crate) async fn search(
-    SignedIn(_): SignedIn,
+    SignedIn(user): SignedIn,
     State(state): State<AppState>,
     body: Result<Json<SearchRequest>, JsonRejection>,
 ) -> Result<Json<SearchResults>, AppError> {
@@ -61,5 +68,15 @@ pub(crate) async fn search(
             score: chunk.score,
         });
     }
-    Ok(Json(SearchResults { results }))
+    let response = SearchResults { results };
+    history::append(
+        &state.pool,
+        user.id,
+        HistoryKind::Search,
+        &request.query,
+        false,
+        &response,
+    )
+    .await?;
+    Ok(Json(response))
 }

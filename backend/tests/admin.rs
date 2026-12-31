@@ -15,7 +15,7 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use backend::{
-    app_with_uploads,
+    app_with_uploads, audit,
     db::pdf::{PdfSummary, SectionSummary, find_summary, save_summary},
     identity::Role,
 };
@@ -125,6 +125,20 @@ async fn enforces_admin_and_origin_and_promotes_the_existing_session(pool: MySql
     let users = send(&reader, Method::GET, "/api/admin/users", StatusCode::OK).await;
     assert_eq!(users["users"][0]["role"], "admin");
     send(&admin, Method::POST, &promote, StatusCode::NO_CONTENT).await;
+    let events = audit::list(&pool, 1, 20).await.unwrap().items;
+    let [event] = events.as_slice() else {
+        panic!("expected one promotion");
+    };
+    let actor_id =
+        sqlx::query_scalar("SELECT id FROM users WHERE email = 'fixture-admin@example.org'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(event.actor_user_id, Some(actor_id));
+    assert_eq!(event.action, "user_promoted");
+    assert_eq!(event.target_type.as_deref(), Some("user"));
+    assert_eq!(event.target_id, Some(user_id.to_string()));
+    assert_eq!(event.details, json!({}));
 }
 
 struct Pdf {
@@ -216,7 +230,7 @@ async fn deletion_retries_partial_failures_and_preserves_unrelated_evidence(pool
                 ResponseTemplate::new(status)
             }
         })
-        .expect(5)
+        .expect(6)
         .mount(&python)
         .await;
     Mock::given(method("POST")).and(path("/search"))
@@ -308,11 +322,36 @@ async fn deletion_retries_partial_failures_and_preserves_unrelated_evidence(pool
         documents
     );
 
+    assert!(audit::list(&pool, 1, 20).await.unwrap().items.is_empty());
     fs::remove_dir(&target.path).unwrap();
     fs::write(&target.path, b"saved upload").unwrap();
+    sqlx::query("RENAME TABLE audit_log TO unavailable_audit_log")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = send(
+        &admin,
+        Method::DELETE,
+        &delete,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(error["error"]["code"], "internal_error");
+    assert!(!target.path.exists());
+    assert_eq!(
+        find_summary(&pool, id).await.unwrap().unwrap(),
+        target.summary
+    );
+    sqlx::query("RENAME TABLE unavailable_audit_log TO audit_log")
+        .execute(&pool)
+        .await
+        .unwrap();
     for _ in 0..2 {
         send(&admin, Method::DELETE, &delete, StatusCode::NO_CONTENT).await;
     }
+    let events = audit::list(&pool, 1, 20).await.unwrap().items;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].action, "document_deleted");
     assert!(!target.path.exists());
     assert!(find_summary(&pool, id).await.unwrap().is_none());
     let sections: i64 =

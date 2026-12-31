@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
+    audit::{self, Event},
     auth::SignedIn,
     db::documents,
     error::AppError,
+    history::{self, HistoryKind},
     python::{AnswerResponse, Citation, KeyFinding, PythonError, SearchChunk},
 };
 
@@ -41,7 +43,7 @@ struct EnrichedCitation {
 }
 
 pub(crate) async fn answer(
-    SignedIn(_): SignedIn,
+    SignedIn(user): SignedIn,
     State(state): State<AppState>,
     body: Result<Json<Question>, JsonRejection>,
 ) -> Result<Json<Answer>, AppError> {
@@ -54,13 +56,14 @@ pub(crate) async fn answer(
     let response = state.python.answer(&question).await?;
     validate(&response)?;
 
-    let ids: Vec<_> = response
+    let mut ids: Vec<_> = response
         .citations
         .iter()
         .map(|citation| citation.document_id)
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
+    ids.sort_unstable();
     let metadata = documents::evidence_metadata(&state.pool, &ids).await?;
     let mut citations = Vec::with_capacity(response.citations.len());
     for citation in response.citations {
@@ -75,14 +78,34 @@ pub(crate) async fn answer(
         });
     }
 
-    Ok(Json(Answer {
+    let answer = Answer {
         abstained: response.abstained,
         reason: response.reason,
         answer: response.answer,
         key_findings: response.key_findings,
         citations,
         chunks: response.chunks,
-    }))
+    };
+    let mut tx = state.pool.begin().await?;
+    history::append(
+        &mut *tx,
+        user.id,
+        HistoryKind::Answer,
+        &question,
+        answer.abstained,
+        &answer,
+    )
+    .await?;
+    audit::append(
+        &mut *tx,
+        Event::QuestionAsked {
+            actor: user.id,
+            document_ids: &ids,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(answer))
 }
 
 fn validate(response: &AnswerResponse) -> Result<(), PythonError> {

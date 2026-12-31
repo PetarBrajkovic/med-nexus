@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::MySqlPool;
+use sqlx::{MySqlConnection, MySqlPool};
 
 #[derive(Serialize, sqlx::FromRow)]
 pub(crate) struct Job {
@@ -28,7 +28,7 @@ pub(crate) async fn find(pool: &MySqlPool, id: u64) -> Result<Option<Job>, sqlx:
 }
 
 pub(crate) async fn create_pubmed(
-    pool: &MySqlPool,
+    conn: &mut MySqlConnection,
     params: &impl Serialize,
     actor: u64,
 ) -> Result<u64, sqlx::Error> {
@@ -36,7 +36,7 @@ pub(crate) async fn create_pubmed(
         sqlx::query("INSERT INTO ingest_jobs (kind, params, started_by) VALUES ('pubmed', ?, ?)")
             .bind(sqlx::types::Json(params))
             .bind(actor)
-            .execute(pool)
+            .execute(conn)
             .await?;
     Ok(result.last_insert_id())
 }

@@ -6,7 +6,7 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use backend::{
-    app,
+    app, audit,
     history::{HistoryKind, append},
     identity::Role,
 };
@@ -236,7 +236,6 @@ async fn reads_original_search_answer_and_abstention_bodies_after_source_deletio
     let api = app(common::state(pool.clone(), root.path(), &python.uri()));
     let owner = common::signed_in(api.clone(), &pool, Role::User).await;
     let admin = common::signed_in(api, &pool, Role::Admin).await;
-    let user_id = owner_id(&pool, Role::User).await;
     let document = Uuid::new_v4();
     sqlx::query("INSERT INTO documents (id, title, source, pmid) VALUES (?, 'Sleep study', 'pubmed', '123')")
         .bind(document)
@@ -299,29 +298,13 @@ async fn reads_original_search_answer_and_abstention_bodies_after_source_deletio
     assert_eq!(answered["citations"][0]["pmid"], "123");
     assert_eq!(abstention["reason"], "insufficient_evidence");
 
-    let mut saved = Vec::new();
-    for (kind, kind_name, question, abstained, body) in [
-        (HistoryKind::Search, "search", "sleep", false, search),
-        (
-            HistoryKind::Answer,
-            "answer",
-            "What was measured?",
-            false,
-            answered,
-        ),
-        (
-            HistoryKind::Answer,
-            "answer",
-            "What was not measured?",
-            true,
-            abstention,
-        ),
-    ] {
-        let id = append(&pool, user_id, kind, question, abstained, &body)
-            .await
-            .unwrap();
-        saved.push((id, kind_name, question, abstained, body));
-    }
+    let history = get(&owner, "/api/history", StatusCode::OK).await;
+    let items = history["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        get(&admin, "/api/history", StatusCode::OK).await["items"],
+        json!([])
+    );
 
     Mock::given(method("DELETE"))
         .and(path(format!("/documents/{document}")))
@@ -344,7 +327,12 @@ async fn reads_original_search_answer_and_abstention_bodies_after_source_deletio
             .is_none()
     );
     let calls = python.received_requests().await.unwrap().len();
-    for (id, kind, question, abstained, body) in saved {
+    for (item, (kind, question, abstained, body)) in items.iter().zip([
+        ("answer", "What was not measured?", true, abstention),
+        ("answer", "What was measured?", false, answered),
+        ("search", "sleep", false, search),
+    ]) {
+        let id = item["id"].as_str().unwrap();
         let detail = get(&owner, &format!("/api/history/{id}"), StatusCode::OK).await;
         let timestamp = detail["created_at"].as_str().unwrap();
         assert!(timestamp.ends_with('Z'));
@@ -356,4 +344,134 @@ async fn reads_original_search_answer_and_abstention_bodies_after_source_deletio
         );
     }
     assert_eq!(python.received_requests().await.unwrap().len(), calls);
+
+    let history_id = items[1]["id"].as_str().unwrap();
+    let detail = format!("/api/history/{history_id}");
+    request(
+        &owner,
+        Method::DELETE,
+        &detail,
+        None,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    get(&owner, &detail, StatusCode::NOT_FOUND).await;
+    let audit = audit::list(&pool, 1, 20).await.unwrap();
+    let [
+        history_deleted,
+        document_deleted,
+        weak_question,
+        cited_question,
+    ] = audit.items.as_slice()
+    else {
+        panic!("expected four audit events");
+    };
+    let user_id = owner_id(&pool, Role::User).await;
+    let admin_id = owner_id(&pool, Role::Admin).await;
+    assert_eq!(history_deleted.action, "history_deleted");
+    assert_eq!(history_deleted.actor_user_id, Some(user_id));
+    assert_eq!(
+        history_deleted.target_type.as_deref(),
+        Some("search_history")
+    );
+    assert_eq!(history_deleted.target_id.as_deref(), Some(history_id));
+    assert_eq!(history_deleted.details, json!({}));
+    assert_eq!(document_deleted.action, "document_deleted");
+    assert_eq!(document_deleted.actor_user_id, Some(admin_id));
+    assert_eq!(document_deleted.target_type.as_deref(), Some("document"));
+    assert_eq!(
+        document_deleted.target_id.as_deref(),
+        Some(document.to_string().as_str())
+    );
+    assert_eq!(document_deleted.details, json!({}));
+    for (event, ids) in [
+        (weak_question, json!([])),
+        (cited_question, json!([document])),
+    ] {
+        assert_eq!(event.action, "question_asked");
+        assert_eq!(event.actor_user_id, Some(user_id));
+        assert_eq!(event.details, json!({"document_ids": ids}));
+    }
+}
+
+#[sqlx::test]
+async fn persistence_failure_returns_no_results_and_rolls_back_answer_and_history_deletion(
+    pool: MySqlPool,
+) {
+    let root = TempDir::new().unwrap();
+    let python = MockServer::start().await;
+    let api = app(common::state(pool.clone(), root.path(), &python.uri()));
+    let owner = common::signed_in(api, &pool, Role::User).await;
+    let id = append(
+        &pool,
+        owner_id(&pool, Role::User).await,
+        HistoryKind::Search,
+        "saved",
+        false,
+        &json!({"results": []}),
+    )
+    .await
+    .unwrap();
+    let detail = format!("/api/history/{id}");
+    Mock::given(method("POST"))
+        .and(path("/answer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "abstained": true, "reason": "insufficient_evidence", "answer": null,
+            "key_findings": [], "citations": [], "chunks": []
+        })))
+        .expect(1)
+        .mount(&python)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunks": []})))
+        .expect(1)
+        .mount(&python)
+        .await;
+    sqlx::query("RENAME TABLE audit_log TO unavailable_audit_log")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let internal =
+        json!({"error":{"code":"internal_error","message":"An internal error occurred."}});
+    assert_eq!(
+        request(
+            &owner,
+            Method::POST,
+            "/api/answer",
+            Some(json!({"question":"private"})),
+            StatusCode::INTERNAL_SERVER_ERROR
+        )
+        .await,
+        internal
+    );
+    assert_eq!(
+        request(
+            &owner,
+            Method::DELETE,
+            &detail,
+            None,
+            StatusCode::INTERNAL_SERVER_ERROR
+        )
+        .await,
+        internal
+    );
+    let listing = get(&owner, "/api/history", StatusCode::OK).await;
+    assert_eq!(listing["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["items"][0]["id"], id);
+    sqlx::query("RENAME TABLE search_history TO unavailable_history")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(
+            &owner,
+            Method::POST,
+            "/api/search",
+            Some(json!({"query":"private","top_k":8})),
+            StatusCode::INTERNAL_SERVER_ERROR
+        )
+        .await,
+        internal
+    );
 }

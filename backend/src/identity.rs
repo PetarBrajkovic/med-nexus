@@ -5,6 +5,8 @@ use argon2::{
 use serde::{Deserialize, Serialize};
 use sqlx::{MySql, MySqlConnection, MySqlPool, Type, mysql::MySqlTypeInfo};
 
+use crate::audit::{self, Event};
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credentials {
@@ -64,7 +66,12 @@ impl From<sqlx::Error> for IdentityError {
 pub async fn register(pool: &MySqlPool, credentials: Credentials) -> Result<User, IdentityError> {
     let (email, password) = validate(credentials)?;
     let hash = hash_password(password).await?;
-    let id = insert_user(&mut *pool.acquire().await?, &email, &hash, Role::User).await?;
+    let mut tx = pool.begin().await?;
+    let id = insert_user(&mut tx, &email, &hash, Role::User).await?;
+    audit::append(&mut *tx, Event::Registered { actor: id })
+        .await
+        .map_err(|_| IdentityError::Database)?;
+    tx.commit().await?;
     Ok(User {
         id,
         email,
@@ -116,12 +123,25 @@ pub(crate) async fn list_users(pool: &MySqlPool) -> Result<Vec<User>, IdentityEr
     )
 }
 
-pub(crate) async fn promote(pool: &MySqlPool, id: u64) -> Result<bool, IdentityError> {
+pub(crate) async fn promote(pool: &MySqlPool, actor: u64, id: u64) -> Result<bool, IdentityError> {
+    let mut tx = pool.begin().await?;
     let updated = sqlx::query("UPDATE users SET role = 'admin' WHERE id = ? AND role = 'user'")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(updated.rows_affected() != 0 || find_user(pool, id).await?.is_some())
+    let exists = if updated.rows_affected() != 0 {
+        audit::append(&mut *tx, Event::UserPromoted { actor, user_id: id })
+            .await
+            .map_err(|_| IdentityError::Database)?;
+        true
+    } else {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?
+    };
+    tx.commit().await?;
+    Ok(exists)
 }
 
 pub async fn seed_admin(

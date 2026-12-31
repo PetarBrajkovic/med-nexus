@@ -5,7 +5,7 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::{identity::IdentityError, python::PythonError};
+use crate::{audit::AuditError, identity::IdentityError, python::PythonError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -31,6 +31,10 @@ pub enum AppError {
     NotFound,
     #[error("method not allowed")]
     MethodNotAllowed,
+    #[error("invalid paging")]
+    InvalidPaging,
+    #[error(transparent)]
+    Audit(#[from] AuditError),
     #[error("invalid request: {0}")]
     BadRequest(String),
     #[error("PDF upload exceeded its size limit")]
@@ -108,6 +112,15 @@ impl IntoResponse for AppError {
                 "method_not_allowed",
                 "Method not allowed.",
             ),
+            Self::InvalidPaging => (StatusCode::BAD_REQUEST, "bad_request", "Invalid paging."),
+            Self::Audit(error) => {
+                tracing::error!(%error, "audit operation failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "An internal error occurred.",
+                )
+            }
             Self::BadRequest(_) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "bad_request",

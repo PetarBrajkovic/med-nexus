@@ -6,7 +6,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header::CONTENT_TYPE},
 };
-use backend::{AppState, app, identity::Role, python::PythonClient};
+use backend::{AppState, app, audit, identity::Role, python::PythonClient};
 use serde_json::{Value, json};
 use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
 use tempfile::TempDir;
@@ -303,7 +303,7 @@ async fn search_rejects_invalid_requests_before_calling_python(pool: MySqlPool) 
 }
 
 #[sqlx::test]
-async fn search_accepts_both_limits_and_skips_mysql_for_empty_results(pool: MySqlPool) {
+async fn search_accepts_both_limits_and_saves_empty_results(pool: MySqlPool) {
     let python = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/search"))
@@ -316,6 +316,13 @@ async fn search_accepts_both_limits_and_skips_mysql_for_empty_results(pool: MySq
         let response = search(pool.clone(), &python, request, StatusCode::OK).await;
         assert_eq!(response, json!({"results":[]}));
     }
+    let saved: Vec<Value> = sqlx::query_scalar(
+        "SELECT response FROM search_history WHERE kind = 'search' AND question = 'trial'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, [json!({"results":[]}), json!({"results":[]})]);
 }
 
 #[sqlx::test]
@@ -814,6 +821,74 @@ async fn registration_login_rotation_rolling_expiry_and_logout(pool: MySqlPool) 
             .status(),
         StatusCode::UNAUTHORIZED
     );
+    let audit = audit::list(&pool, 1, 20).await.unwrap();
+    let recorded: Vec<_> = audit
+        .items
+        .into_iter()
+        .map(|event| (event.action, event.actor_user_id, event.details))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            ("logged_out".into(), Some(user_id), json!({})),
+            ("logged_in".into(), Some(user_id), json!({})),
+            ("logged_in".into(), Some(user_id), json!({})),
+            (
+                "login_failed".into(),
+                None,
+                json!({"email":"reader@example.org"})
+            ),
+            ("registered".into(), Some(user_id), json!({})),
+        ]
+    );
+}
+
+#[sqlx::test]
+async fn missing_audit_storage_blocks_sign_in_but_not_rejection_or_logout(pool: MySqlPool) {
+    let api = app(state(pool.clone(), Path::new("."), "http://127.0.0.1:1"));
+    let reg = browser_request(&api, Method::POST, "/api/register", None, Some(CREDENTIALS)).await;
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let cookie = login(&api, None, "user").await;
+    sqlx::query("RENAME TABLE audit_log TO unavailable_audit_log")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rejected = browser_request(
+        &api,
+        Method::POST,
+        "/api/login",
+        None,
+        Some(r#"{"email":"unknown@example.org","password":"not the password"}"#),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response_json(rejected).await,
+        error_body("invalid_credentials", "Wrong email or password")
+    );
+    let blocked = browser_request(&api, Method::POST, "/api/login", None, Some(CREDENTIALS)).await;
+    assert_eq!(blocked.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!blocked.headers().contains_key("set-cookie"));
+    let registration = browser_request(
+        &api,
+        Method::POST,
+        "/api/register",
+        None,
+        Some(r#"{"email":"other@example.org","password":"not the password"}"#),
+    )
+    .await;
+    assert_eq!(registration.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    let logout = browser_request(&api, Method::POST, "/api/logout", Some(&cookie), None).await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    let revoked = browser_request(&api, Method::GET, "/api/me", Some(&cookie), None).await;
+    assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

@@ -200,6 +200,20 @@ async fn unsafe_name_cannot_choose_the_path_and_the_job_is_queued(pool: MySqlPoo
             "fixture-user@example.org".into()
         )
     );
+    let events = backend::audit::list(&pool, 1, 20).await.unwrap().items;
+    let [event] = events.as_slice() else {
+        panic!("expected one upload");
+    };
+    let actor_id = sqlx::query_scalar("SELECT uploaded_by FROM documents WHERE id = ?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(event.actor_user_id, Some(actor_id));
+    assert_eq!(event.action, "pdf_uploaded");
+    assert_eq!(event.target_type.as_deref(), Some("document"));
+    assert_eq!(event.target_id, Some(id.to_string()));
+    assert_eq!(event.details, json!({}));
     assert_eq!(db::interrupt_running(&pool).await.unwrap(), 0);
     assert_counts(&pool, 1).await;
 }
@@ -741,6 +755,13 @@ async fn filesystem_failure_rolls_back_job_and_document(pool: MySqlPool) {
     )
     .await;
     assert_eq!(reply["error"]["code"], "internal_error");
+    assert!(
+        backend::audit::list(&pool, 1, 20)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
     assert_counts(&pool, 0).await;
     assert_eq!(
         fs::read_to_string(&blocked_directory).unwrap(),

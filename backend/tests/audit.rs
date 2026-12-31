@@ -1,7 +1,4 @@
-#[path = "../src/audit.rs"]
-mod audit;
-
-use audit::{AuditError, Event, append, list};
+use backend::audit::{AuditError, Event, append, list};
 use serde_json::json;
 use sqlx::MySqlPool;
 use uuid::Uuid;
@@ -243,4 +240,123 @@ async fn database_failure_is_not_an_empty_page_or_successful_append() {
         append(&pool, Event::LoggedOut { actor: 1 }).await,
         Err(AuditError::Database)
     ));
+}
+
+mod common;
+
+#[sqlx::test]
+async fn audit_route_pages_safe_fields_and_requires_admin(pool: MySqlPool) {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use backend::{app, identity::Role};
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    let root = TempDir::new().unwrap();
+    let api = app(common::state(
+        pool.clone(),
+        root.path(),
+        "http://127.0.0.1:1",
+    ));
+    let reader = common::signed_in(api.clone(), &pool, Role::User).await;
+    let admin = common::signed_in(api.clone(), &pool, Role::Admin).await;
+    let actor: u64 = sqlx::query_scalar("SELECT id FROM users WHERE role = 'user'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET timestamp = 1782907200")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        append(
+            &mut *conn,
+            Event::HistoryDeleted {
+                actor,
+                history_id: 7,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    sqlx::query("SET timestamp = 1782907140")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    append(
+        &mut *conn,
+        Event::LoginFailed {
+            email: "private@example.org",
+        },
+    )
+    .await
+    .unwrap();
+    drop(conn);
+
+    async fn get(api: axum::Router, uri: &str, status: StatusCode) -> serde_json::Value {
+        let res = api
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status, "{uri}");
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        serde_json::from_slice(&to_bytes(res.into_body(), 8192).await.unwrap()).unwrap()
+    }
+    for (api, status, code) in [
+        (api, StatusCode::UNAUTHORIZED, "unauthorized"),
+        (reader, StatusCode::FORBIDDEN, "forbidden"),
+    ] {
+        assert_eq!(get(api, "/api/audit", status).await["error"]["code"], code);
+    }
+    let first = get(admin.clone(), "/api/audit", StatusCode::OK).await;
+    assert_eq!(first["has_more"], true);
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 20);
+    for (item, id) in items.iter().zip((1..=20).rev()) {
+        assert_eq!(
+            *item,
+            json!({"id":id.to_string(),"action":"history_deleted","actor_user_id":actor.to_string(),"target_type":"search_history","target_id":"7","created_at":"2026-07-01T12:00:00Z"})
+        );
+    }
+    let second = get(
+        admin.clone(),
+        "/api/audit?page=2&page_size=20",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        second,
+        json!({"items":[{"id":"21","action":"login_failed","actor_user_id":null,"target_type":null,"target_id":null,"created_at":"2026-07-01T11:59:00Z"}],"has_more":false})
+    );
+    assert_eq!(
+        get(admin.clone(), "/api/audit?page=3", StatusCode::OK).await,
+        json!({"items":[],"has_more":false})
+    );
+    assert_eq!(
+        get(admin.clone(), "/api/audit?page_size=100", StatusCode::OK).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        21
+    );
+    for query in [
+        "page=0",
+        "page=-1",
+        "page=bad",
+        "page_size=0",
+        "page_size=101",
+    ] {
+        assert_eq!(
+            get(
+                admin.clone(),
+                &format!("/api/audit?{query}"),
+                StatusCode::BAD_REQUEST
+            )
+            .await["error"]["code"],
+            "bad_request"
+        );
+    }
 }
