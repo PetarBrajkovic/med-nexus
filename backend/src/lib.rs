@@ -4,6 +4,7 @@ mod auth;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod history;
 pub mod identity;
 mod imports;
 pub mod pdf_ingest;

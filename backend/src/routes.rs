@@ -14,7 +14,8 @@ use tower_http::{
 use tracing::Level;
 
 use crate::{
-    AppState, admin, answer, auth, db, error::AppError, imports, pdf_ingest, pdf_upload, search,
+    AppState, admin, answer, auth, db, error::AppError, history, imports, pdf_ingest, pdf_upload,
+    search,
 };
 
 #[derive(Serialize)]
@@ -42,6 +43,8 @@ pub fn app_with_uploads(state: AppState, uploads: PathBuf) -> Router {
         .route("/me", get(auth::me))
         .route("/search", post(search::search))
         .route("/answer", post(answer::answer))
+        .route("/history", get(history::list))
+        .route("/history/{id}", get(history::get).delete(history::delete))
         .route("/imports/pubmed", post(imports::pubmed))
         .route("/imports/{id}", get(imports::status))
         .route("/imports/{id}/retry", post(imports::retry))
