@@ -61,6 +61,12 @@ export function createSession() {
     }
   }
 
+  function revokeAdminAccess(user: Identity) {
+    if (user.role === "admin" && identity() === user) {
+      setState({ kind: "signed-in", identity: { ...user, role: "user" } });
+    }
+  }
+
   async function submit(mode: "login" | "register", credentials: AccountCredentials) {
     if (mutating) throw new Error("Account request already in progress");
     mutating = true;
@@ -97,7 +103,7 @@ export function createSession() {
 
   channel.onmessage = retryRestore;
   void restore();
-  return { state, identity, retryRestore, expire, submit, signOut };
+  return { state, identity, retryRestore, expire, revokeAdminAccess, submit, signOut };
 }
 
 export const Session = createContext<ReturnType<typeof createSession>>();
