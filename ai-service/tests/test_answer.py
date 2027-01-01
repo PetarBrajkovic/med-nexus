@@ -297,13 +297,49 @@ def test_eval_without_retrieval_rejects_fake_citations(service):
 @pytest.mark.parametrize("decision", [None, "unknown"])
 def test_eval_answer_requires_valid_decision(service, decision):
     client, _, generate = service
-    generate.return_value = json.dumps({**GENERATED, "decision": decision})
+    generate.return_value = json.dumps({**GENERATED, "evidence_available": True, "decision": decision})
     assert post(client, decision=True).status_code == 503
+
+
+@pytest.mark.parametrize("output", [
+    {"answer": "null", "key_findings": [], "decision": "maybe"},
+    {**GENERATED, "answer": "yes", "decision": "yes"},
+])
+def test_eval_rejects_uncited_verdict_or_quoted_null(service, output):
+    client, _, generate = service
+    generate.return_value = json.dumps({"evidence_available": True, **output})
+    response = post(client, decision=True)
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Ollama returned invalid answer citations"
+    generate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("output", [
+    {"evidence_available": False, "answer": "Uncited"},
+    {"evidence_available": False, "decision": "no"},
+    {"evidence_available": 0},
+    {"evidence_available": True},
+    {**GENERATED, "decision": "yes"},
+])
+def test_inconsistent_evidence_decision_is_not_an_abstention(service, output):
+    client, _, generate = service
+    generate.return_value = json.dumps(output)
+    assert post(client, decision=True).status_code == 503
+    generate.assert_awaited_once()
+
+
+def test_no_rag_decision_keeps_null_abstention(service):
+    client, _, generate = service
+    generate.return_value = '{"answer":null,"key_findings":[],"decision":null}'
+    response = post(client, decision=True, use_retrieval=False)
+    assert response.status_code == 200
+    assert response.json()["abstained"] is True
+    assert response.json()["decision"] is None
 
 
 def test_model_may_abstain_with_available_evidence(service):
     client, _, generate = service
-    generate.return_value = '{"answer":null,"key_findings":[],"decision":null}'
+    generate.return_value = '{"evidence_available":false}'
     response = post(client, decision=True)
     assert response.status_code == 200
     assert response.json() == {
@@ -326,7 +362,7 @@ def test_finding_marker_redundant_with_citations_is_rendered_once(service):
 
 def test_eval_with_retrieval_returns_decision_and_citations(service):
     client, retrieve, generate = service
-    generate.return_value = json.dumps({**GENERATED, "decision": "maybe"})
+    generate.return_value = json.dumps({**GENERATED, "evidence_available": True, "decision": "maybe"})
     response = post(client, decision=True)
     assert response.status_code == 200
     assert response.json()["decision"] == "maybe"

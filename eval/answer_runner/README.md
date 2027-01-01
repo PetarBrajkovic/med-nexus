@@ -34,6 +34,13 @@ Use separate manifests, stores, artifacts and run IDs for smoke tests. Add
 scope. Otherwise the runner requires full `pubmedqa` verification. Smoke
 results are not benchmark results.
 
+Report IDs `10201555` and `10331115` were used to debug decision-mode
+citation failures on the four-question smoke corpus. Disclose this exposure
+when reporting results; neither is an untouched test example. The retrieval
+arm now asks the model to assess evidence availability before giving a
+verdict; the baseline has no evidence check. Use fresh run IDs and record
+the new service revision rather than mixing generations across revisions.
+
 Before opening checkpoints or calling `/health`, the runner checks E04's
 `verification.json` against `plan.json`, both manifests, scope and PMID
 membership. `--port` must match the verified Python origin. `--corpus-id` is

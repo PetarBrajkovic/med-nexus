@@ -270,9 +270,11 @@ The reranker's candidate pool is never smaller than `top_k`.
 
 Search, check abstention, then one LLM call. Rust calls only this endpoint for users.
 `use_retrieval: false` skips retrieval entirely; it exists for the no-RAG baseline in
-the evaluation. `decision: true` (evaluation-only, default `false`) adds one
-instruction to the same prompt and returns a PubMedQA-style `"decision": "yes" | "no" | "maybe"`
-field (`null` when abstained).
+the evaluation. `decision: true` (evaluation-only, default `false`) returns a
+PubMedQA-style `"decision": "yes" | "no" | "maybe"` field (`null` when abstained).
+With retrieval, the same generation must either explicitly report insufficient
+evidence or supply a decision and cited answer. The evidence flag is internal
+to model generation. Malformed responses remain service errors, not abstentions.
 
 In an answer with retrieval, each key finding must cite at least one marker.
 Inline markers and finding citations resolve through `citations`; each citation
