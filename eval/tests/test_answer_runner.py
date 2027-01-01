@@ -6,11 +6,14 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 
 from answer_runner.__main__ import main
 from answer_runner.evidence import cited_findings, export_sheet
 from answer_runner.metrics import score_arm
 from answer_runner.runner import RequestError, replay_pair, request_json
+from corpus import compare_membership, digest, freeze, write_json
+from corpus.live import isolated_target
 from run_storage import iter_results
 
 MODEL = "medgemma2:e4b-q4_K_M"
@@ -68,21 +71,48 @@ class RunnerTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.manifests = self.root / "manifests"
         self.manifests.mkdir()
+        self.corpus = self.root / "corpus"
+        self.verification = self.corpus / "verification.json"
+        self.target = isolated_target("http://127.0.0.1:8041", "http://127.0.0.1:8040",
+                                      "http://127.0.0.1:8042", "eval_test", 3307, "eval_test")
         self.runs = self.root / "runs"
         self.pair = self.runs / "example"
         self.common = [str(self.manifests), "example", "--runs-dir", str(self.runs)]
         self.run_args = [
             "run", *self.common, "--revision", "fixture-rev", "--model", MODEL,
+            "--corpus-dir", str(self.corpus), "--smoke",
             "--corpus-id", "fixture-corpus", "--cutoff", "0.25", "--port", "8040",
         ]
         self.http = self.enterContext(patch("answer_runner.runner.HTTPConnection"))
         self.connection = self.http.return_value
         self.healthy = {"ollama_model": MODEL, "ollama_model_ready": True}
 
-    def manifest(self, rows, split="report"):
-        path = self.manifests / f"{split}.jsonl"
-        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-        return path
+    def manifest(self, rows=None, split="report"):
+        other = "report" if split == "tune" else "tune"
+        for name, questions in (
+            (other, [question("201"), question("202", held_out=True)]),
+            (split, rows or [question("101"), question("102", held_out=True)]),
+        ):
+            path = self.manifests / f"{name}.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in questions), encoding="utf-8")
+        self.plan = freeze(self.manifests, self.corpus, True, self.target["python"], lambda _: [])
+        self.verify()
+        return self.manifests / f"{split}.jsonl"
+
+    def verify(self, first_doc=DOC_ID):
+        start = UUID(first_doc).int
+        docs = {
+            str(UUID(int=start + i)): {
+                "pmid": pmid, "source": "pubmed", "status": "indexed", "deleting": False,
+            }
+            for i, pmid in enumerate(self.plan["final_pmids"])
+        }
+        self.report = {
+            "format": 1, "scope": "smoke", "target": self.target,
+            "plan_sha256": digest((self.corpus / "plan.json").read_bytes()),
+            **compare_membership(self.plan, docs, dict.fromkeys(docs, 2)),
+        }
+        write_json(self.verification, self.report)
 
     def invoke(self, args):
         output, errors = io.StringIO(), io.StringIO()
@@ -141,6 +171,9 @@ class RunnerTests(unittest.TestCase):
             self.assertIs(config["flags"].pop("use_retrieval"), enabled)
             self.assertEqual(config["model"], MODEL)
             self.assertEqual(config["flags"]["temperature"], 0)
+            for key in ("target", "plan_sha256", "document_map_sha256", "actual_pmids_sha256"):
+                self.assertEqual(config["flags"][key], self.report[key])
+            self.assertEqual(config["flags"]["corpus_scope"], "smoke")
             self.assertEqual(config["seeds"]["generation"], 42)
         self.assertEqual(*configs)
         paths = self.pair / "rag"
@@ -182,8 +215,103 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.invoke(replay_args)[0], 1)
         self.assertEqual(sheet.read_text(encoding="utf-8"), "already labeled")
 
+    def test_requires_matching_successful_verification_before_storage_or_http(self):
+        self.manifest()
+        self.verification.unlink()
+        self.assertEqual(self.invoke(self.run_args)[0], 1)
+        for changes, message in (
+            ({"verified": False}, "successful verification"),
+            ({"plan_sha256": "0" * 64}, "frozen plan"),
+            ({"actual_pmids": []}, "membership"),
+            ({"document_map_sha256": None}, "document_map_sha256"),
+            ({"target": dict(self.target, python="http://127.0.0.1:8050")}, "Python target"),
+        ):
+            with self.subTest(message=message):
+                write_json(self.verification, self.report | changes)
+                code, _, error = self.invoke(self.run_args)
+                self.assertEqual(code, 1)
+                self.assertIn(message, error)
+        write_json(self.verification, self.report)
+        full = self.run_args.copy()
+        full.remove("--smoke")
+        self.assertIn("scope must be pubmedqa", self.invoke(full)[2])
+        tune = self.manifests / "tune.jsonl"
+        tune.write_bytes(tune.read_bytes().replace(b"Question", b"Changed"))
+        self.assertIn("frozen plan disagrees", self.invoke(self.run_args)[2])
+        self.assertFalse(self.runs.exists())
+        self.http.assert_not_called()
+
+    def test_resume_rechecks_verification_and_rejects_rebuilt_document_map(self):
+        self.manifest()
+        self.connection.getresponse.side_effect = [
+            http_response(200, self.healthy), http_response(200, answered()), KeyboardInterrupt(),
+        ]
+        with self.assertRaises(KeyboardInterrupt):
+            self.invoke(self.run_args)
+        self.http.reset_mock()
+        write_json(self.verification, dict(self.report, verified=False))
+        self.assertIn("successful verification", self.invoke(self.run_args)[2])
+        self.verify(first_doc="6f1c2a9e-4702-4a8f-a650-a61b84d36d5c")
+        self.assertTrue(self.report["verified"])
+        self.assertIn("incompatible run configuration", self.invoke(self.run_args)[2])
+        self.http.assert_not_called()
+        self.assertEqual(len(list(iter_results(self.pair / "rag"))), 1)
+
+    def test_replay_rejects_pairs_without_recorded_document_map(self):
+        self.manifest()
+        self.connection.getresponse.side_effect = [
+            http_response(200, self.healthy), http_response(200, answered()),
+            http_response(200, answered(rag=False)),
+            http_response(200, abstained()), http_response(200, answered(rag=False)),
+        ]
+        self.assertEqual(self.invoke(self.run_args)[0], 0)
+        for arm in ("rag", "no-rag"):
+            path = self.pair / arm / "config.json"
+            config = json.loads(path.read_bytes())
+            del config["flags"]["document_map_sha256"]
+            write_json(path, config)
+        with self.assertRaisesRegex(ValueError, "E04 document map"):
+            replay_pair(self.manifests, self.pair)
+
+    def test_invalid_markers_are_missing_live_and_block_resume_replay_and_export(self):
+        self.manifest()
+        malformed = answered()
+        malformed.update(answer="Claim [1] [2,3]", citations=malformed["citations"][:1],
+                         key_findings=[{"text": "Claim", "citations": [1]}])
+        conflict = answered()
+        conflict["key_findings"] = [{"text": "Claim [2]", "citations": [1]}]
+        baseline = http_response(200, answered(rag=False))
+        self.connection.getresponse.side_effect = [
+            http_response(200, self.healthy), http_response(200, malformed), baseline,
+            http_response(200, conflict), baseline,
+        ]
+        code, output, error = self.invoke(self.run_args)
+        self.assertEqual(code, 2)
+        self.assertIn("malformed inline", error)
+        self.assertIn("conflict", error)
+        rag = json.loads(output)["arms"]["rag"]
+        self.assertEqual(rag["missing_response_count"], 2)
+        self.assertEqual(rag["abstention_count"], 0)
+        self.assertEqual(list(iter_results(self.pair / "rag")), [])
+
+        self.http.reset_mock()
+        sheet = self.root / "labels.csv"
+        replay = ["replay", *self.common]
+        for response, message in ((malformed, "malformed inline"), (conflict, "conflict")):
+            rows = [{"question_id": "101", "response": response},
+                    {"question_id": "102", "response": abstained()}]
+            path = self.pair / "rag" / "results.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            for args in (self.run_args, replay, [*replay, "--label-sheet", str(sheet)]):
+                with self.subTest(message=message, args=args):
+                    code, _, error = self.invoke(args)
+                    self.assertEqual(code, 1)
+                    self.assertIn(message, error)
+                    self.assertFalse(sheet.exists())
+        self.http.assert_not_called()
+
     def test_interrupt_after_first_arm_recovers_torn_baseline_row(self):
-        self.manifest([question("101")])
+        self.manifest()
         self.connection.getresponse.side_effect = [
             http_response(200, self.healthy), http_response(200, answered()), KeyboardInterrupt(),
         ]
@@ -195,18 +323,20 @@ class RunnerTests(unittest.TestCase):
         self.http.reset_mock()
         self.connection.getresponse.side_effect = [
             http_response(200, self.healthy), http_response(200, abstained()),
+            http_response(200, abstained()), http_response(200, answered(rag=False)),
         ]
         self.assertEqual(self.invoke(self.run_args)[0], 0)
         requests = self.wire_calls()
-        self.assertEqual(len(requests), 2)
+        self.assertEqual(len(requests), 4)
         self.assertIs(requests[1][2]["use_retrieval"], False)
         self.assertEqual(list(iter_results(baseline.parent))[0]["response"], abstained())
 
     def test_configuration_and_manifest_changes_are_rejected_before_requests(self):
-        path = self.manifest([question("101")])
+        path = self.manifest()
         self.connection.getresponse.side_effect = [
             http_response(200, self.healthy), http_response(200, answered()),
             http_response(200, answered(rag=False)),
+            http_response(200, abstained()), http_response(200, answered(rag=False)),
         ]
         self.assertEqual(self.invoke(self.run_args)[0], 0)
         self.http.reset_mock()
@@ -220,7 +350,7 @@ class RunnerTests(unittest.TestCase):
         self.http.assert_not_called()
 
     def test_tune_cannot_export_and_model_mismatch_cannot_run(self):
-        self.manifest([question("101")], split="tune")
+        self.manifest(split="tune")
         args = [*self.run_args, "--split", "tune"]
         self.connection.getresponse.return_value = http_response(
             200, dict(self.healthy, ollama_model="different"),
@@ -233,6 +363,7 @@ class RunnerTests(unittest.TestCase):
         self.connection.getresponse.side_effect = [
             http_response(200, self.healthy), http_response(200, answered()),
             http_response(200, answered(rag=False)),
+            http_response(200, abstained()), http_response(200, answered(rag=False)),
         ]
         self.assertEqual(self.invoke(args)[0], 0)
         labels = self.root / "labels.csv"
@@ -297,6 +428,9 @@ class ScoreAndEvidenceTests(unittest.TestCase):
             (dict(raw, answer="Unsupported marker [3]."), True, "inline evidence markers"),
             (dict(raw, key_findings=[{"text": "Claim", "citations": [True]}]), True, "finding citations"),
             (dict(raw, key_findings=[{"text": "Claim", "citations": []}]), True, "finding citations"),
+            (dict(raw, answer="Claim [1] [02]"), True, "malformed inline"),
+            (dict(raw, key_findings=[{"text": "Claim [1,2]", "citations": [1, 2]}]), True, "malformed inline"),
+            (dict(answered(rag=False), answer="Claim [2,3]"), False, "malformed inline"),
             (raw, False, "no-RAG response included evidence"),
             (dict(abstained(), decision="yes"), True, "inconsistent abstention"),
         ]:

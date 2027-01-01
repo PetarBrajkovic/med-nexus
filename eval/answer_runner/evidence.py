@@ -15,6 +15,13 @@ def nonblank(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def inline_markers(text: str) -> set[int]:
+    rest = INLINE_MARKER.sub("", text)
+    if "[" in rest or "]" in rest or not any(char.isalnum() for char in rest):
+        raise ValueError("malformed inline evidence markers or missing claim text")
+    return {int(marker) for marker in INLINE_MARKER.findall(text)}
+
+
 def chunk_key(item: dict) -> tuple[str, int]:
     document_id = item.get("document_id")
     index = item.get("chunk_index")
@@ -65,7 +72,7 @@ def cited_findings(response: dict, use_retrieval: bool) -> list[list[dict]]:
             raise ValueError("citation does not resolve to a returned chunk")
         by_marker[marker] = {"marker": marker, "chunk": chunks_by_key[key]}
 
-    markers = {int(marker) for marker in INLINE_MARKER.findall(answer)}
+    markers = inline_markers(answer)
     if bool(markers) != use_retrieval or not markers <= by_marker.keys():
         raise ValueError("missing or unresolved inline evidence markers")
 
@@ -78,6 +85,8 @@ def cited_findings(response: dict, use_retrieval: bool) -> list[list[dict]]:
             or any(type(ref) is not int or ref not in by_marker for ref in refs)
         ):
             raise ValueError("invalid finding text or unresolved finding citations")
+        if not inline_markers(finding["text"]).issubset(refs):
+            raise ValueError("inline finding markers conflict with finding citations")
         evidence.append([by_marker[ref] for ref in refs])
     return evidence
 

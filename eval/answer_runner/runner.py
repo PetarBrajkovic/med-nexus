@@ -9,6 +9,7 @@ from pathlib import Path
 from time import monotonic
 
 from dataset import SEED as SPLIT_SEED, ManifestRow
+from retrieval_runner.__main__ import verified_corpus
 from run_storage import RunStorage, iter_results
 
 from .evidence import DECISIONS, cited_findings, nonblank
@@ -100,7 +101,8 @@ def summarize(questions: dict[str, ManifestRow], responses: dict[str, dict]) -> 
 
 def run_pair(
     manifest_dir: Path, pair_dir: Path, *, split: str, revision: str, model: str,
-    corpus_id: str, cutoff: float, port: int, top_k: int, timeout: float, label_seed: int,
+    corpus_dir: Path, smoke: bool, corpus_id: str, cutoff: float,
+    port: int, top_k: int, timeout: float, label_seed: int,
 ) -> dict:
     if not 1 <= port <= 65535 or not 1 <= top_k <= 2**32 - 1:
         raise ValueError("port or top_k out of range")
@@ -108,8 +110,14 @@ def run_pair(
         raise ValueError("cutoff must be finite and timeout must be positive and finite")
     if not nonblank(corpus_id):
         raise ValueError("corpus_id must be nonblank")
+    plan, corpus_flags = verified_corpus(manifest_dir, corpus_dir, smoke)
+    if corpus_flags["target"]["python"] != f"http://127.0.0.1:{port}":
+        raise ValueError("Python target does not match E04 verification")
     questions, manifest_digest = read_manifest(manifest_dir, split)
+    if manifest_digest != plan["manifest_sha256"][split]:
+        raise ValueError("selected manifest does not match the frozen E04 plan")
     flags = {
+        **corpus_flags,
         "port": port, "top_k": top_k, "decision": True, "temperature": TEMPERATURE,
         "answer_score_cutoff": cutoff, "timeout_seconds": timeout,
         "corpus_id": corpus_id, "manifest_sha256": manifest_digest,
@@ -168,6 +176,9 @@ def replay_pair(manifest_dir: Path, pair_dir: Path) -> tuple[dict, dict, dict, d
     rag, baseline = configs
     if rag != baseline or rag["flags"].get("decision") is not True:
         raise ValueError("answer arm configurations do not match")
+    map_digest = rag["flags"].get("document_map_sha256")
+    if not isinstance(map_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", map_digest):
+        raise ValueError("answer pair lacks a recorded E04 document map digest")
     split = rag.get("split")
     questions, manifest_digest = read_manifest(manifest_dir, split)
     if rag["flags"].get("manifest_sha256") != manifest_digest:

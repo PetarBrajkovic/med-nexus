@@ -19,7 +19,10 @@ def main(argv: list[str] | None = None) -> int:
     live.add_argument("--split", choices=("tune", "report"), default="report")
     live.add_argument("--revision", required=True, help="Git commit for the evaluated service")
     live.add_argument("--model", required=True, help="expected exact Ollama tag")
-    live.add_argument("--corpus-id", required=True, help="frozen evaluation corpus identifier")
+    live.add_argument("--corpus-id", required=True, help="operator label for the verified corpus")
+    live.add_argument("--corpus-dir", type=Path, required=True,
+                      help="E04 directory with plan.json and successful verification.json")
+    live.add_argument("--smoke", action="store_true", help="require E04 smoke instead of full scope")
     live.add_argument("--cutoff", required=True, type=float, help="configured ANSWER_SCORE_CUTOFF")
     live.add_argument("--port", type=int, default=8000, help="AI service port on 127.0.0.1")
     live.add_argument("--top-k", type=int, default=8)
@@ -35,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.manifest_dir, directory, split=args.split, revision=args.revision,
                 model=args.model, corpus_id=args.corpus_id, cutoff=args.cutoff,
                 port=args.port, top_k=args.top_k, timeout=args.timeout,
-                label_seed=args.label_seed,
+                label_seed=args.label_seed, corpus_dir=args.corpus_dir, smoke=args.smoke,
             )
         else:
             metrics, questions, responses, config = replay_pair(args.manifest_dir, directory)

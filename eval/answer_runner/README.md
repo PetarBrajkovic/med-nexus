@@ -1,25 +1,47 @@
 # Paired PubMedQA answers and citation labeling
 
-Run from `eval/` with Python 3.12+. No extra packages are required. The runner
-consumes the [E01 manifests](../dataset/README.md) and uses the existing
+Run from `eval/` with Python 3.12+. The runner needs no extra packages.
+It consumes the [E01 manifests](../dataset/README.md) and uses the existing
 [E03 run storage](../README.md). It has no access to MySQL, Qdrant or Ollama;
 its only service is the Python AI API on `127.0.0.1`. It does not start or
 configure that service, import a corpus, tune a threshold or read credentials.
 
 ## Run and resume
 
-With an **already running, isolated** AI service and a frozen evaluation
-corpus, run the following from Bash. Substitute the actual port, corpus
-identifier and configured cutoff. The revision must describe the running
-service (use `git rev-parse HEAD` only if that is the deployed revision).
+First freeze and import the [E04 corpus](../corpus/README.md) on disposable
+stores. Follow E04 for verification dependencies and reader credentials.
+**Run a fresh successful verification before every run, including resume.**
+Stop on failure even if an old report exists. The Bash example below uses
+E04's example stack; substitute the actual ports, names and configured cutoff.
+The revision must describe the running service (use `git rev-parse HEAD` only
+if that is the deployed revision).
 For a report run, #100 owns calibration and freezing those settings first.
 
 ```bash
+python -m corpus verify data/pqal data/corpus-97 --isolated \
+  --python http://127.0.0.1:18000 --rust http://127.0.0.1:13000 \
+  --qdrant http://127.0.0.1:16333 --collection eval_97 \
+  --mysql-port 13306 --database eval_97 &&
 python -m answer_runner run data/pqal report-answers \
+  --corpus-dir data/corpus-97 \
   --split report --revision "$(git rev-parse HEAD)" \
-  --model medgemma2:e4b-q4_K_M --port 8040 \
+  --model medgemma2:e4b-q4_K_M --port 18000 \
   --corpus-id pqal-frozen-v1 --cutoff 0.25 --label-seed 99
 ```
+
+Use separate manifests, stores, artifacts and run IDs for smoke tests. Add
+`--smoke` to E04 freeze, import, verify **and** `answer_runner run` for that
+scope. Otherwise the runner requires full `pubmedqa` verification. Smoke
+results are not benchmark results.
+
+Before opening checkpoints or calling `/health`, the runner checks E04's
+`verification.json` against `plan.json`, both manifests, scope and PMID
+membership. `--port` must match the verified Python origin. `--corpus-id` is
+only a label. Both arms pin the entire verified target, scope, plan hash,
+expected and actual PMID hashes and `document_map_sha256`. Reimporting with
+new UUIDs or point counts requires a new run ID, even for identical PMIDs.
+Check service wiring yourself and keep stores unchanged: these files cannot
+prove live membership or verify passage text.
 
 Each question gets the same `question`, `top_k` (default 8) and `decision: true`
 in both arms; only `use_retrieval` changes. The runner checks the selected
@@ -60,10 +82,18 @@ python -m answer_runner replay data/pqal report-answers \
 ```
 
 Replay checks that both arm configs match (aside from retrieval) and that the
-manifest has the recorded hash. It reads committed rows and recalculates
+selected manifest has the recorded hash. It requires a recorded E04 document
+map digest, not live stores or a new verification. Pre-gate runs must be
+rerun under new IDs. It reads committed rows and recalculates
 metrics without making requests or rewriting the run snapshots. Compare arms
 as report results only when `missing_pair_count` is zero. The summary gives
 per-arm counts and `paired_count` so that partial coverage is visible.
+
+Live, resume and replay (including export) validate the same citation rules.
+Use separate positive markers like `[1][2]`, never `[1] [2,3]`. A marker in
+finding text must also appear in that finding's structured citations. Invalid
+live responses, including HTTP 503, remain missing; invalid saved rows stop
+replay before scoring or writing a sheet.
 
 - **Accuracy (abstention wrong):** correct decisions divided by valid responses.
   **Answered-only accuracy:** the same numerator over non-abstained responses.
