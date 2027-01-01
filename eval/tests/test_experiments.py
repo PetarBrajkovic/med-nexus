@@ -53,6 +53,20 @@ class ExperimentTests(unittest.TestCase):
         self.config = protocol(self.inputs, self.e04, "rev", "digest")
         self.hit = {"chunks": [chunk(0, "Example.")]}
 
+    def test_eligible_corpus_only_drops_declared_distractor(self):
+        from experiments.eligible import UNAVAILABLE, eligible_plan
+
+        inputs = corpus.read_manifests(self.inputs, False)
+        links = {seed: [UNAVAILABLE, "5"] for seed in inputs["seeds"]}
+        original = corpus.build_plan(inputs, links)
+        plan = eligible_plan(inputs, original)
+        self.assertEqual(plan["final_pmids"], ["1", "3", "5"])
+        self.assertIn(UNAVAILABLE, original["final_pmids"])
+        with self.assertRaises(ValueError):
+            eligible_plan(inputs, plan)
+        with self.assertRaises(ValueError):
+            eligible_plan(dict(inputs, seeds=[UNAVAILABLE]), original)
+
     def test_tune_resume_and_freeze_integrity(self):
         search = Mock(side_effect=[self.hit, RuntimeError(), {"chunks": []}])
         with self.assertRaises(RuntimeError):

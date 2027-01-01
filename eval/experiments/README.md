@@ -67,6 +67,23 @@ match questions. `timings.jsonl` records wall seconds for returned live phases
 (including resumes, not interrupted processes); answer totals sum successful
 request durations, not retries. Keep all raw rows and sheets local.
 
+## E07 live corpus exception (before tuning)
+
+Two Rust import attempts and a direct PubMed fetch left PMID 38064889
+unavailable. It was a neighbor of 25280365, not a gold. Preserve the original
+10,716-ID plan, journal and failed verification in `data/e04`. For this run
+only, use `data/eligible` instead of `data/e04` in `args`, and replace the
+`corpus verify` line in `live` with:
+
+```bash
+python -m experiments.eligible data/pqal data/e04 data/eligible --isolated &&
+```
+
+This reads both stores afresh and requires exactly that one missing distractor
+under the original plan, then exact membership under the separately derived
+10,715-ID plan. It records the source hash and exclusion. No replacement,
+changed question set, relaxed gold exclusion or synthetic import receipt.
+
 ## Human review
 
 Open the UTF-8 CSV as text. For each key finding, compare it only with its
