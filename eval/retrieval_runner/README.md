@@ -18,46 +18,68 @@ No services, credentials or extra packages are needed for discovery.
 
 ## Parent integration smoke
 
-1. Use the parent's **disposable** E04 setup. Verify the frozen PubMed-only
-   inventory and no held-out gold abstracts, and check that the local Python
-   service points to that inventory's separate Qdrant collection. Stop imports
-   and mutations before running. Do not use dev or shared stores. `--disposable`
-   is an explicit operator confirmation, not an isolation or corpus verifier.
-2. Provision a separate MySQL account with only `SELECT` on the disposable
-   schema's `documents` table. Set `EVAL_MYSQL_USER` and `EVAL_MYSQL_PASSWORD`
-   in the environment without printing them or saving them in run files. The
-   runner connects only to `127.0.0.1`; its only database lookup is one
-   parameterized `SELECT` per nonempty response, using the `BINARY(16)` UUID
-   keys of indexed PubMed rows. Install the optional driver in the eval venv.
-3. Set `AI_PORT`, `MYSQL_PORT` and `MYSQL_DATABASE` to the disposable targets
-   and `CORPUS_LIST` to E04's frozen list. Use the E01 output directory (here
-   `data/pqal`, containing `report.jsonl` and `metadata.json`). In Bash:
+1. Use the parent's [disposable E04 setup](../corpus/README.md), not dev or
+   shared stores. For this example, run `python -m corpus freeze` and
+   `python -m corpus import` with `--smoke`, using `data/pqal-smoke` as the
+   manifests and `data/corpus-smoke` as the artifact directory. The manifest
+   directory must contain both E01 JSONL splits and `metadata.json`. Confirm
+   Python points to the exact disposable Qdrant collection and stop mutations. `--disposable` is an operator
+   confirmation, not proof of service wiring or isolation.
+2. Use a separate MySQL account with only `SELECT` on the disposable schema's
+   `documents` table. Set `EVAL_MYSQL_USER` and `EVAL_MYSQL_PASSWORD` without
+   printing them or saving them in run files. The runner connects only to
+   `127.0.0.1`; it uses one parameterized `SELECT` per nonempty response, using
+   the `BINARY(16)` UUID keys of indexed PubMed rows.
+3. **Before every invocation, including resume, require a fresh successful
+   `corpus verify` on the same stack and manifests.** Pass the E04 artifact
+   directory via `--corpus-dir`; there is no `--corpus-sha256` override.
+   The runner reads `plan.json` and `verification.json` and checks their
+   agreement with both manifests, scope, PMID membership and CLI targets
+   before making requests. For example, in Bash (use your disposable ports
+   and names):
 
    ```bash
    python -m pip install -r retrieval_runner/requirements.txt
-   corpus_sha=$(sha256sum "$CORPUS_LIST" | cut -d ' ' -f 1)
-   python -m retrieval_runner data/pqal report retrieval-smoke --limit 2 \
-     --revision "$(git rev-parse HEAD)" --corpus-sha256 "$corpus_sha" \
-     --ai-url "http://127.0.0.1:$AI_PORT" --mysql-port "$MYSQL_PORT" \
-     --mysql-database "$MYSQL_DATABASE" --disposable
+   manifests=data/pqal-smoke
+   corpus_dir=data/corpus-smoke
+   ai_url=http://127.0.0.1:18000
+   mysql_port=13306
+   database=eval_97
+
+   python -m corpus verify "$manifests" "$corpus_dir" --smoke --isolated \
+     --python "$ai_url" --rust http://127.0.0.1:13000 \
+     --qdrant http://127.0.0.1:16333 --collection eval_97 \
+     --mysql-port "$mysql_port" --database "$database" &&
+   python -m retrieval_runner "$manifests" report retrieval-smoke --limit 2 \
+     --revision "$(git rev-parse HEAD)" --corpus-dir "$corpus_dir" --smoke \
+     --ai-url "$ai_url" --mysql-port "$mysql_port" \
+     --mysql-database "$database" --disposable
    ```
+
+   `--smoke` explicitly opts into E04 `scope: "smoke"`; without it the runner
+   requires `scope: "pubmedqa"`. `--limit` only selects questions; it cannot
+   opt into a smoke corpus or bypass verification. E07 owns the full runs.
 
 4. Check that all six `runs/retrieval-smoke-<mode>-<off|on>/` folders have the
    same two IDs, the expected flags, raw chunk scores and UUID-to-PMID mappings.
    Compare one mapping with the disposable inventory. Inspect `metrics.json`
    for the scored and held-out counts and any document shortfalls. Rerun the
-   same command with unchanged inputs to exercise resume (no new `/search`
-   requests or UUID lookups for completed rows). Smoke output is not a thesis
-   result. Confirm the demo corpus has indexed hits for at least one smoke
-   question so this also exercises MySQL mapping.
+   verify-and-run pair with unchanged inputs to exercise resume (no new
+   `/search` requests or UUID lookups for completed rows). Smoke output is not
+   a thesis result. Confirm the demo corpus has indexed hits for at least one
+   smoke question so this also exercises MySQL mapping.
 
 ## Reading and resuming results
 
 - Each arm is one E03 run. `config.json` records request flags (`top_k: 50`,
   `retrieval`, `rerank`), retrieval model tags, revision, split and seed,
-  non-secret targets and manifest/selection/corpus digests. Keep the verified
-  inventory, models and targets fixed: digests identify inputs but don't prove
-  what is loaded in the services.
+  the E04 target and scope, manifest and selection digests, and
+  `plan_sha256`, `expected_pmids_sha256`, `actual_pmids_sha256` and
+  `document_map_sha256`. An import that changes UUIDs or point counts cannot
+  resume the old run, even with identical PMIDs; use a new run prefix. Keep
+  the verified inventory, models and targets fixed. The runner checks evidence
+  files, not live membership, wiring or chunk contents. Never run after a failed
+  verify or a store change, even if an older report is still present.
 - Each `results.jsonl` row preserves the raw `/search` response, including
   score and response order; the saved UUID-to-PMID map allows replay without
   querying MySQL. Missing or null PMIDs are evidence errors, not misses. An empty

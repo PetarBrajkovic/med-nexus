@@ -2,12 +2,14 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 from uuid import UUID
 
+from corpus import compare_membership, digest, freeze, write_json
+from corpus.live import isolated_target
 from retrieval_runner import read_manifest, run_sweep
 from retrieval_runner.__main__ import main
 from retrieval_runner.clients import lookup_pmids, search_client
@@ -42,7 +44,7 @@ class SweepTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.config = {
             "revision": "test", "model": "test", "split": "report",
-            "seeds": {"split": 94}, "flags": {"corpus_sha256": "test-corpus"},
+            "seeds": {"split": 94}, "flags": {},
         }
         self.questions = [question("102"), question("111"), question("900", held_out=True)]
 
@@ -142,32 +144,6 @@ class SweepTests(unittest.TestCase):
             run_sweep(self.root, "stray", self.questions[:1], self.config,
                       lambda _: self.fail("must reject the mismatched set"), lookup)
 
-    def test_cli_reads_e01_directory_and_can_bound_the_smoke(self):
-        (self.root / "metadata.json").write_text('{"seed":94}', encoding="utf-8")
-        manifest = self.root / "report.jsonl"
-        manifest.write_text("".join(json.dumps(q) + "\n" for q in self.questions), encoding="utf-8")
-        runs = self.root / "runs"
-        argv = ["retrieval_runner", str(self.root), "report", "cli-smoke",
-                "--runs-dir", str(runs), "--limit", "1", "--revision", "test",
-                "--corpus-sha256", "0" * 64, "--ai-url", "http://127.0.0.1:8041",
-                "--mysql-port", "3307", "--mysql-database", "disposable", "--disposable"]
-        env = {"EVAL_MYSQL_USER": "test-reader", "EVAL_MYSQL_PASSWORD": "not-a-real-password"}
-        search = Mock(return_value=response(2))
-        with patch("sys.argv", argv), patch.dict("os.environ", env), \
-                patch("retrieval_runner.__main__.mysql_lookup", return_value=nullcontext(lookup)), \
-                patch("retrieval_runner.__main__.search_client", return_value=search), \
-                redirect_stdout(io.StringIO()):
-            main()
-        self.assertEqual(search.call_count, 6)
-        config_path = runs / "cli-smoke-dense-off" / "config.json"
-        text = config_path.read_text(encoding="utf-8")
-        self.assertNotIn(env["EVAL_MYSQL_USER"], text)
-        self.assertNotIn(env["EVAL_MYSQL_PASSWORD"], text)
-        config = json.loads(text)
-        self.assertEqual(config["seeds"], {"split": 94})
-        self.assertEqual(config["flags"]["manifest_sha256"], read_manifest(manifest)[1])
-        self.assertEqual([r["question_id"] for r in iter_results(config_path.parent)], ["102"])
-
     def test_manifest_validation(self):
         path = self.root / "report.jsonl"
         row = self.questions[0] | {"question": "First\u2028Second?"}
@@ -180,6 +156,150 @@ class SweepTests(unittest.TestCase):
         path.write_text(json.dumps(row | {"held_out": "false"}) + "\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "invalid E01 manifest row"):
             read_manifest(path)
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.manifests = self.root / "manifests"
+        self.manifests.mkdir()
+        self.corpus = self.root / "corpus"
+        self.runs = self.root / "runs"
+        self.manifest = self.manifests / "report.jsonl"
+        for name, pmids in (("tune", ("101", "801")), ("report", ("102", "802"))):
+            manifest = self.manifests / f"{name}.jsonl"
+            rows = [question(pmids[0]), question(pmids[1], held_out=True)]
+            manifest.write_text("".join(json.dumps(q) + "\n" for q in rows), encoding="utf-8")
+        write_json(self.manifests / "metadata.json", {"seed": 94})
+        self.target = isolated_target("http://127.0.0.1:8042", "http://127.0.0.1:8041",
+                                      "http://127.0.0.1:8043", "eval_test", 3307, "eval_test")
+        self.plan = freeze(self.manifests, self.corpus, True, self.target["python"], lambda _: [])
+        self.plan_path = self.corpus / "plan.json"
+        self.verification = self.corpus / "verification.json"
+        self.report = self.verified_snapshot()
+        write_json(self.verification, self.report)
+        self.argv = ["retrieval_runner", str(self.manifests), "report", "cli-smoke",
+                     "--runs-dir", str(self.runs), "--limit", "1", "--revision", "test",
+                     "--corpus-dir", str(self.corpus), "--smoke", "--ai-url", self.target["python"],
+                     "--mysql-port", "3307", "--mysql-database", "eval_test", "--disposable"]
+        self.env = {"EVAL_MYSQL_USER": "test-reader", "EVAL_MYSQL_PASSWORD": "not-a-real-password"}
+        self.enterContext(patch.dict("os.environ", self.env))
+        self.resolve = Mock(side_effect=lookup)
+        self.mysql = self.enterContext(patch("retrieval_runner.__main__.mysql_lookup",
+                                             return_value=nullcontext(self.resolve)))
+        self.search = Mock(return_value=response(2))
+        self.client = self.enterContext(patch("retrieval_runner.__main__.search_client",
+                                              return_value=self.search))
+
+    def verified_snapshot(self, report_document=2):
+        rows = {uuid(1): "101", uuid(report_document): "102"}
+        documents = {doc: {"pmid": pmid, "source": "pubmed", "status": "indexed", "deleting": False}
+                     for doc, pmid in rows.items()}
+        return {"format": 1, "scope": self.plan["scope"], "target": self.target,
+                "plan_sha256": digest(self.plan_path.read_bytes()),
+                **compare_membership(self.plan, documents, dict.fromkeys(rows, 1))}
+
+    def invoke(self, argv=None):
+        with patch("sys.argv", self.argv if argv is None else argv), redirect_stdout(io.StringIO()):
+            main()
+
+    def assert_rejected(self, message, argv=None, code=1):
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as raised:
+            self.invoke(argv)
+        self.assertEqual(raised.exception.code, code)
+        self.assertIn(message, err.getvalue())
+        self.search.assert_not_called()
+        self.mysql.assert_not_called()
+        self.resolve.assert_not_called()
+
+    def test_cli_pins_verified_corpus_and_can_bound_the_smoke(self):
+        self.invoke()
+        self.assertEqual(self.search.call_count, 6)
+        self.mysql.assert_called_once_with(3307, "eval_test", self.env["EVAL_MYSQL_USER"],
+                                           self.env["EVAL_MYSQL_PASSWORD"])
+        for path in self.runs.iterdir():
+            text = (path / "config.json").read_text(encoding="utf-8")
+            for value in self.env.values():
+                self.assertNotIn(value, text)
+            config = json.loads(text)
+            self.assertEqual(config["seeds"], {"split": 94})
+            flags = config["flags"]
+            self.assertEqual(flags["manifest_sha256"], read_manifest(self.manifest)[1])
+            self.assertEqual(flags["corpus_scope"], "smoke")
+            for key in ("target", "plan_sha256", "expected_pmids_sha256",
+                        "actual_pmids_sha256", "document_map_sha256"):
+                self.assertEqual(flags[key], self.report[key])
+            self.assertEqual([r["question_id"] for r in iter_results(path)], ["102"])
+        self.search.reset_mock()
+        self.mysql.reset_mock()
+        self.invoke()
+        self.search.assert_not_called()
+        self.mysql.assert_not_called()
+
+    def test_cli_requires_corpus_directory_and_smoke_opt_in(self):
+        argv = self.argv.copy()
+        pos = argv.index("--corpus-dir")
+        argv[pos:pos + 2] = ["--corpus-sha256", self.plan["final_pmids_sha256"]]
+        self.assert_rejected("--corpus-dir", argv, code=2)
+        self.assert_rejected("verification scope must be pubmedqa",
+                             [arg for arg in self.argv if arg != "--smoke"])
+
+    def test_cli_rejects_missing_plan_or_verification(self):
+        for path in (self.verification, self.plan_path):
+            with self.subTest(path=path.name):
+                raw = path.read_bytes()
+                path.unlink()
+                self.assert_rejected(path.name)
+                path.write_bytes(raw)
+        self.client.assert_not_called()
+        self.assertFalse(self.runs.exists())
+
+    def test_cli_rejects_failed_or_mismatched_verification(self):
+        for field, value, message in (
+            ("verified", False, "must record successful verification"),
+            ("verified", 1, "must record successful verification"),
+            ("scope", "pubmedqa", "verification scope must be smoke"),
+            ("target", {}, "valid disposable target"),
+            ("plan_sha256", "0" * 64, "does not match the frozen plan"),
+            ("expected_pmids_sha256", "0" * 64, "PMID membership does not match"),
+            ("actual_pmids_sha256", "0" * 64, "PMID membership does not match"),
+            ("actual_pmids", ["101", "802"], "PMID membership does not match"),
+            ("document_map_sha256", None, "requires a document_map_sha256"),
+        ):
+            with self.subTest(field=field, value=value):
+                write_json(self.verification, self.report | {field: value})
+                self.assert_rejected(message)
+        self.client.assert_not_called()
+        self.assertFalse(self.runs.exists())
+
+    def test_cli_binds_both_manifests_and_live_targets(self):
+        for flag, other in (("--ai-url", "http://127.0.0.1:8044"),
+                            ("--mysql-port", "3308"), ("--mysql-database", "eval_other")):
+            with self.subTest(flag=flag):
+                argv = self.argv.copy()
+                argv[argv.index(flag) + 1] = other
+                self.assert_rejected("target does not match E04 verification", argv)
+        for manifest in (self.manifest, self.manifests / "tune.jsonl"):
+            with self.subTest(manifest=manifest.name):
+                raw = manifest.read_bytes()
+                manifest.write_bytes(raw.replace(b"Example question", b"Changed question", 1))
+                self.assert_rejected("frozen plan disagrees with its neighbor evidence or manifests")
+                manifest.write_bytes(raw)
+        self.client.assert_not_called()
+
+    def test_cli_rejects_resume_after_failed_verification_or_changed_uuid_map(self):
+        self.invoke()
+        for client in (self.search, self.mysql, self.resolve):
+            client.reset_mock()
+        write_json(self.verification, self.report | {"verified": False})
+        self.assert_rejected("must record successful verification")
+
+        rebuilt = self.verified_snapshot(report_document=3)
+        self.assertTrue(rebuilt["verified"])
+        self.assertNotEqual(rebuilt["document_map_sha256"], self.report["document_map_sha256"])
+        self.assertEqual(rebuilt["actual_pmids_sha256"], self.report["actual_pmids_sha256"])
+        write_json(self.verification, rebuilt)
+        self.assert_rejected("incompatible run configuration")
 
 
 class ClientTests(unittest.TestCase):
