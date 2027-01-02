@@ -146,7 +146,7 @@ class RunnerTests(unittest.TestCase):
         ]
         code, output, errors = self.invoke(self.run_args)
         self.assertEqual(code, 2)
-        for diagnostic in ("HTTP 503", "does not resolve", "TimeoutError"):
+        for diagnostic in ("HTTP 503: Ollama unavailable", "does not resolve", "TimeoutError"):
             self.assertIn(diagnostic, errors)
         metrics = json.loads(output)
         self.assertEqual(metrics["paired_count"], 1)

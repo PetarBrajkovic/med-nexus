@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import string
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
@@ -21,6 +22,13 @@ ORIGINAL = "Participants recorded their total sleep duration each day.\nThe tria
 GENERATED = {
     "answer": "The trial measured sleep duration [1].",
     "key_findings": [{"text": "Sleep time was recorded daily.", "citations": [1]}],
+}
+
+
+EVIDENCE = {
+    "evidence_available": True, "decision": "maybe",
+    "answer": {"text": "The trial measured sleep duration.", "citations": [1]},
+    "key_findings": GENERATED["key_findings"],
 }
 
 
@@ -297,7 +305,7 @@ def test_eval_without_retrieval_rejects_fake_citations(service):
 @pytest.mark.parametrize("decision", [None, "unknown"])
 def test_eval_answer_requires_valid_decision(service, decision):
     client, _, generate = service
-    generate.return_value = json.dumps({**GENERATED, "evidence_available": True, "decision": decision})
+    generate.return_value = json.dumps({**EVIDENCE, "decision": decision})
     assert post(client, decision=True).status_code == 503
 
 
@@ -310,7 +318,7 @@ def test_eval_rejects_uncited_verdict_or_quoted_null(service, output):
     generate.return_value = json.dumps({"evidence_available": True, **output})
     response = post(client, decision=True)
     assert response.status_code == 503
-    assert response.json()["detail"] == "Ollama returned invalid answer citations"
+    assert response.json()["detail"] == "Ollama returned malformed answer JSON"
     generate.assert_awaited_once()
 
 
@@ -319,7 +327,7 @@ def test_eval_rejects_uncited_verdict_or_quoted_null(service, output):
     {"evidence_available": False, "decision": "no"},
     {"evidence_available": 0},
     {"evidence_available": True},
-    {**GENERATED, "decision": "yes"},
+    {k: v for k, v in EVIDENCE.items() if k != "evidence_available"},
 ])
 def test_inconsistent_evidence_decision_is_not_an_abstention(service, output):
     client, _, generate = service
@@ -362,12 +370,68 @@ def test_finding_marker_redundant_with_citations_is_rendered_once(service):
 
 def test_eval_with_retrieval_returns_decision_and_citations(service):
     client, retrieve, generate = service
-    generate.return_value = json.dumps({**GENERATED, "evidence_available": True, "decision": "maybe"})
+    generate.return_value = json.dumps(EVIDENCE)
     response = post(client, decision=True)
     assert response.status_code == 200
     assert response.json()["decision"] == "maybe"
+    assert response.json()["answer"] == "The trial measured sleep duration. [1]"
+    schema = generate.await_args.kwargs["output_format"]["$defs"]
+    assert schema["CitedClaim"]["properties"]["citations"]["items"]["enum"] == [1]
+    assert schema["SupportedDecision"]["properties"]["key_findings"]["maxItems"] == 2
     assert response.json()["citations"] == [
         {"marker": 1, "document_id": str(DOC), "chunk_index": 3},
     ]
     retrieve.assert_called_once()
     generate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("claim", [
+    {"text": "Measured", "citations": []}, {"text": "Measured", "citations": [0]},
+    {"text": "Measured", "citations": [2]}, {"text": "Measured", "citations": [True]},
+    {"text": "Measured [1, 2]", "citations": [1]}, {"text": "...", "citations": [1]},
+])
+@pytest.mark.parametrize("field", ["answer", "key_findings"])
+def test_reject_invalid_structured_claim(service, claim, field):
+    client, _, generate = service
+    generate.return_value = json.dumps({**EVIDENCE, field: claim if field == "answer" else [claim]})
+    assert post(client, decision=True).status_code == 503
+    generate.assert_awaited_once()
+
+
+def test_eval_rag_claim_grammar_limits_plain_json_text(service):
+    client, _, generate = service
+    generate.return_value = json.dumps(EVIDENCE)
+    assert post(client, decision=True).status_code == 200
+    generate.assert_awaited_once()
+    schema = generate.await_args.kwargs["output_format"]
+    pattern = schema["$defs"]["CitedClaim"]["properties"]["text"]["pattern"]
+    assert re.fullmatch(pattern, "Participants’ measurements improved by 5%.")
+    assert re.fullmatch(pattern, "x" * 220)
+    for invalid in (
+        "", "x" * 221, 'Claim", "key_findings": {"text": "Finding', "Claim [1]", "Claim\\q",
+        *(f"Claim{chr(i)}" for i in range(32)),
+    ):
+        assert not re.fullmatch(pattern, invalid)
+
+
+def test_unescaped_claim_quote_remains_service_error(service):
+    client, _, generate = service
+    generate.return_value = json.dumps(EVIDENCE).replace(
+        EVIDENCE["answer"]["text"], 'The trial measured "sleep duration".',
+    )
+    response = post(client, decision=True)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Ollama returned malformed answer JSON"}
+    generate.assert_awaited_once()
+
+
+def test_render_model_sources_as_separate_markers(service):
+    client, retrieve, generate = service
+    retrieve.return_value = SearchResponse(chunks=[chunk(), chunk(index=4)])
+    generate.return_value = json.dumps({
+        **EVIDENCE, "answer": {"text": "Measured duration", "citations": [2, 1]},
+    })
+    response = post(client, decision=True)
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Measured duration [2][1]"
+    assert [(c["marker"], c["chunk_index"]) for c in response.json()["citations"]] == [(1, 3), (2, 4)]

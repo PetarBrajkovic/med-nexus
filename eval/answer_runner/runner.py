@@ -62,7 +62,16 @@ def request_json(port: int, timeout: float, path: str, payload: dict | None = No
             connection.request(method, path, body=body, headers=headers)
             with connection.getresponse() as response:
                 if not 200 <= response.status < 300:
-                    raise RequestError(f"{path}: HTTP {response.status}")
+                    message = f"{path}: HTTP {response.status}"
+                    if response.status == 503:
+                        try:
+                            error = json.loads(response.read(1024))
+                        except (ValueError, OSError, HTTPException):
+                            error = None
+                        detail = error.get("detail") if isinstance(error, dict) else None
+                        if isinstance(detail, str) and re.fullmatch(r"[a-zA-Z0-9 ._-]{1,120}", detail):
+                            message += f": {detail}"
+                    raise RequestError(message)
                 try:
                     result = json.loads(response.read().decode("utf-8"))
                     json.dumps(result, allow_nan=False)
@@ -103,7 +112,10 @@ def run_pair(
     manifest_dir: Path, pair_dir: Path, *, split: str, revision: str, model: str,
     corpus_dir: Path, smoke: bool, corpus_id: str, cutoff: float,
     port: int, top_k: int, timeout: float, label_seed: int,
+    rag_revision: str | None = None, only_arm: str | None = None,
 ) -> dict:
+    if (rag_revision is None) != (only_arm is None) or (only_arm is not None and only_arm not in ARMS):
+        raise ValueError("a revised RAG experiment must run one service revision at a time")
     if not 1 <= port <= 65535 or not 1 <= top_k <= 2**32 - 1:
         raise ValueError("port or top_k out of range")
     if not isfinite(cutoff) or not isfinite(timeout) or timeout <= 0:
@@ -127,19 +139,24 @@ def run_pair(
         "seeds": {"split": SPLIT_SEED, "generation": GENERATION_SEED, "label_sample": label_seed},
     }
     stores = {
-        arm: RunStorage(pair_dir, arm, dict(config, flags=dict(flags, use_retrieval=enabled)))
+        arm: RunStorage(pair_dir, arm, dict(
+            config, revision=rag_revision if enabled and rag_revision else revision,
+            flags=dict(flags, use_retrieval=enabled),
+        ))
         for arm, enabled in ARMS.items()
     }
     responses = {
         arm: read_responses(stores[arm].path, questions, enabled) for arm, enabled in ARMS.items()
     }
-    if any(len(arm_rows) < len(questions) for arm_rows in responses.values()):
+    active = ARMS if only_arm is None else {only_arm: ARMS[only_arm]}
+    if any(len(responses[arm]) < len(questions) for arm in active):
         health = request_json(port, min(5, timeout), "/health")
         if health.get("ollama_model") != model or health.get("ollama_model_ready") is not True:
             raise RequestError("/health: expected ready Ollama model does not match the service")
 
+    failures = 0
     for qid, question in questions.items():
-        for arm, enabled in ARMS.items():
+        for arm, enabled in active.items():
             if stores[arm].is_completed(qid):
                 continue
             request = {
@@ -152,6 +169,9 @@ def run_pair(
                 cited_findings(response, enabled)
             except (RequestError, ValueError) as exc:
                 print(f"{arm} {qid!r}: {exc}; will retry on resume", file=sys.stderr)
+                failures += 1
+                if only_arm and failures >= 3:
+                    raise RequestError("three failed requests; inspect the amended arm before resuming") from exc
                 continue
             stores[arm].append_result({
                 "question_id": qid, "response": response, "elapsed_seconds": monotonic() - started,
@@ -164,7 +184,9 @@ def run_pair(
     return metrics
 
 
-def replay_pair(manifest_dir: Path, pair_dir: Path) -> tuple[dict, dict, dict, dict]:
+def replay_pair(
+    manifest_dir: Path, pair_dir: Path, *, rag_revision: str | None = None,
+) -> tuple[dict, dict, dict, dict]:
     configs = []
     for arm, enabled in ARMS.items():
         config = json.loads((pair_dir / arm / "config.json").read_bytes())
@@ -174,7 +196,8 @@ def replay_pair(manifest_dir: Path, pair_dir: Path) -> tuple[dict, dict, dict, d
             raise ValueError(f"{arm}: unexpected retrieval flag")
         configs.append(config)
     rag, baseline = configs
-    if rag != baseline or rag["flags"].get("decision") is not True:
+    expected = baseline if rag_revision is None else dict(baseline, revision=rag_revision)
+    if rag != expected or rag["flags"].get("decision") is not True:
         raise ValueError("answer arm configurations do not match")
     map_digest = rag["flags"].get("document_map_sha256")
     if not isinstance(map_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", map_digest):
@@ -186,4 +209,4 @@ def replay_pair(manifest_dir: Path, pair_dir: Path) -> tuple[dict, dict, dict, d
     responses = {
         arm: read_responses(pair_dir / arm, questions, enabled) for arm, enabled in ARMS.items()
     }
-    return summarize(questions, responses), questions, responses, rag
+    return summarize(questions, responses), questions, responses, baseline
