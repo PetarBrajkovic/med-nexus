@@ -10,6 +10,9 @@ silently drifting.
 
 ### Change log
 
+- **Evaluation (§6, #17 amendment):** after partial human review, replace the
+  planned full manual citation assessment with an exploratory AI assessment
+  and a separate human comparison. No change to the local application.
 - **Backend language: Java/Spring Boot → Rust.** The architecture is unchanged:
   Rust takes the API service's role, and Python FastAPI keeps the AI work.
 - **Implementation workflow:** agent-written batches, independent review, human
@@ -246,9 +249,29 @@ more than a wrapper around an existing LLM.
 2. **Baseline comparison** — the same LLM answering **with** retrieval vs.
    **without** retrieval. If RAG wins measurably, that is shown with data rather
    than assertion.
-3. **Citation faithfulness** — what fraction of claims in an answer are actually
-   supported by a retrieved passage.
+3. **Citation support** — what fraction of sampled key findings the judge
+   rates fully supported by their cited passages, not medical correctness.
 4. **Ablations** — dense-only vs. hybrid; with vs. without reranker.
+
+**Citation assessment (#102).** E07 sampled 50 non-abstained report answers
+(99 findings). A human rated the first 20 findings from 10 answers before the
+method changed. This convenience subset is not a representative test set.
+The remaining 79 human ratings stay missing.
+
+For a separate exploratory analysis, a fresh external GPT-6.3 Astra session
+(medium effort) received the 99 findings in shuffled order (seed 101), each
+with only its cited passages and no human ratings. This one-off evaluation
+used an external model, unlike the local app and frozen answer runs. A finding
+is **supported** if the passages substantiate all material parts, **partial**
+if support is incomplete or a qualification is missing, and **unsupported**
+if support is absent or the evidence contradicts it.
+
+Rebuild tables offline from saved ratings. Report all three AI proportions
+with 95% percentile intervals (5,000 draws of whole answers, seed 101).
+Intervals describe sampling variation, not judge reliability. Report human
+counts and exact agreement separately on the overlap. All human ratings were
+supported, so agreement cannot establish detection of partial or unsupported
+claims. Never pool the two sources or treat AI ratings as human validation.
 
 **Benchmarks:** use existing labeled sets to avoid hand-labeling everything —
 **PubMedQA**, **BioASQ**, and the **MIRAGE** benchmark from the MedRAG toolkit.
