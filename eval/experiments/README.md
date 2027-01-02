@@ -94,24 +94,61 @@ amended evaluation, not an untouched confirmation of the original protocol.
 No label-based tuning. Keep the original freeze, cutoff, data, retrieval,
 weights, seeds and decoding settings. Do not count errors as abstentions.
 
-Use `--revision af991dbe343694d8611871f6b3b8f5d51060d1ee` as before.
-For the amended comparison only, append
-`--rag-revision fb16321b63796bd023bef792f55ec1acb806d527` to both answers
-and replay. Before starting, copy only the validated original `no-rag/`
-directory unchanged into a fresh `report-answers-v2/`. Never import old RAG
-rows. Run `live answers --service-cutoff "$ANSWER_SCORE_CUTOFF" --arm rag`
-with the revised service, then `--arm no-rag` with the original service.
-Restore the identical stores, check the deployed revision and run eligible
-verification before each invocation. Each arm pins its own service revision;
-all other parameters must agree. Exit 2 refers to missing rows in the active
-arm; three errors stop that invocation for inspection. Replay still requires
-all 500 pairs. Use a fresh `labels-v2.csv`; results go to `summary-v2.json`.
+The first amendment (`fb16321`) stopped after 16 completed RAG rows.
+Report IDs 10798511, 11034241 and 11340218 exposed malformed JSON despite
+normal generation stops. The final revision excludes quotes, backslashes and
+control characters from the generated claim grammar. All seven failure cases
+passed an unscored diagnostic. Disclose all nine exposed IDs, including the
+two earlier smoke cases. No diagnostic or earlier RAG rows enter the totals.
 
 Only evaluation RAG generation changes. Each supported answer and its one
 or two findings are bounded claims with explicit source arrays. The service
 renders selected answer sources as separate markers, never guesses missing
 sources, and still rejects malformed or out-of-range claims. An explicit
-negative evidence flag still yields abstention. Diagnostic calls are unscored.
+negative evidence flag still yields abstention. The comparison measures the
+complete answer paths, not a change in retrieval alone.
+
+### Replay the completed experiment offline
+
+From `eval/`, point `archive` at a **working copy** of the private archive
+containing `data/pqal`, `data/eligible` and `runs/e07-json-safe`. Replay
+refreshes metric files. No model, database, credentials or network required.
+Keep the original CSV intact; use a separate copy for human labels.
+
+```bash
+runs="$archive/runs/e07-json-safe"
+revision=af991dbe343694d8611871f6b3b8f5d51060d1ee
+rag=10f001a72d0df90011f559664aec61461ed999fa
+digest=9f2540124fb27a2d5b115ef045a5f561587119b99713b5cf920650089baaea4e
+args=("$archive/data/pqal" "$archive/data/eligible" "$runs"
+      --revision "$revision" --rag-revision "$rag" --model-digest "$digest")
+python -m experiments replay "${args[@]}"
+```
+
+`summary-v2.json` requires 500 complete pairs. To reproduce the blank sheet,
+add `--sheet` with a **new** CSV path. `amendment.json` in the completed
+archive records provenance, diagnostic exposure and the original baseline
+prefix hash; it is an operator record, not a replacement for `frozen.json`.
+
+### Live reproduction of the amendment
+
+Use the eligible verification above, not the generic corpus command. Start
+with a new run directory containing copies of the original `frozen.json`,
+`tune/` and six `report-{dense,sparse,hybrid}-{off,on}/` directories. Use
+those same verified stores and input files. Rebuild `args` above with the
+new path. For a fresh run, start both answer arms empty. For the recorded
+restart only, we copied the verified original 107-row `no-rag/` checkpoint
+unchanged into `report-answers-v2/`. Never import previous RAG rows.
+
+Deploy the service at `$rag`, confirm the frozen cutoff and run
+`live answers --service-cutoff "$ANSWER_SCORE_CUTOFF" --arm rag`. Then
+restore the original `$revision` service for `--arm no-rag`. Run the CLI
+from the final code for both. Verify the eligible inventory and deployment
+before every invocation. Each arm pins its own revision; other shared
+parameters must agree. Exit 2 refers to missing rows in the active arm;
+three errors stop that invocation for inspection. On completion use the
+amended replay command above. Do not combine these runs with the original
+`report-answers/` or the failed intermediate checkpoints.
 
 ## Human review
 
