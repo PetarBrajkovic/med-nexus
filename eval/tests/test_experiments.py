@@ -3,7 +3,7 @@ import json
 import math
 import os
 import unittest
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -103,7 +103,7 @@ class ExperimentTests(unittest.TestCase):
         with patch("sys.argv", argv), redirect_stdout(io.StringIO()):
             self.assertEqual(main(), 0)
 
-    def test_all_arms_offline_replay_and_sheet(self):
+    def run_original_experiment(self):
         with self.assertRaisesRegex(ValueError, "before report"):
             freeze(self.inputs, self.runs, self.config)
         search = Mock(side_effect=[self.hit, {"chunks": []}] + [self.hit] * 12)
@@ -116,6 +116,10 @@ class ExperimentTests(unittest.TestCase):
         health = {"ollama_model_ready": True, "ollama_model": MODEL}
         with patch("answer_runner.runner.request_json", side_effect=[health] + [answered(), answered(rag=False)] * 2):
             self.invoke("answers", "--service-cutoff", "0.85")
+        return search
+
+    def test_all_arms_offline_replay_and_sheet(self):
+        search = self.run_original_experiment()
         self.invoke("answers", "--service-cutoff", "0.85")
         sheet = self.runs / "labels.csv"
         self.invoke("replay", "--sheet", str(sheet))
@@ -127,3 +131,47 @@ class ExperimentTests(unittest.TestCase):
         self.invoke("replay")
         self.assertEqual(saved, summary.read_bytes())
         self.assertEqual(search.call_count, 14)
+
+    def test_revised_rag_keeps_only_original_baseline_and_pins_both_services(self):
+        import shutil
+
+        self.run_original_experiment()
+        pair = self.runs / "report-answers-v2"
+        original = self.runs / "report-answers" / "no-rag"
+        shutil.copytree(original, pair / "no-rag")
+        baseline = pair / "no-rag" / "results.jsonl"
+        prefix = baseline.read_bytes().splitlines(keepends=True)[0]
+        baseline.write_bytes(prefix)
+        revision = ["--rag-revision", "fix"]
+        flags = [*revision, "--service-cutoff", "0.85", "--arm"]
+        health = {"ollama_model_ready": True, "ollama_model": MODEL}
+        with patch("answer_runner.runner.request_json", side_effect=[health, answered(), answered()]) as calls:
+            self.invoke("answers", *flags, "rag")
+            self.assertEqual(calls.call_count, 3)
+            self.assertTrue(all(c.args[-1]["use_retrieval"] for c in calls.call_args_list[1:]))
+        self.assertEqual(baseline.read_bytes(), prefix)
+        with patch("answer_runner.runner.request_json", side_effect=[health, answered(rag=False)]) as calls:
+            self.invoke("answers", *flags, "no-rag")
+            self.assertEqual(calls.call_count, 2)
+            self.assertFalse(calls.call_args.args[-1]["use_retrieval"])
+        self.assertTrue(baseline.read_bytes().startswith(prefix))
+        self.invoke("replay", *revision)
+        result = json.loads((self.runs / "summary-v2.json").read_bytes())
+        self.assertEqual(result["service_revisions"], {"rag": "fix", "no-rag": "rev"})
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.invoke("replay", "--rag-revision", "other")
+
+    def test_amended_arm_stops_after_three_failures(self):
+        from answer_runner.runner import RequestError
+
+        self.run_original_experiment()
+        health = {"ollama_model_ready": True, "ollama_model": MODEL}
+        errors = [RequestError("HTTP 503")] * 3
+        rows = {str(i): question(str(i)) for i in range(4)}
+        sha = self.config["flags"]["manifest_sha256"]["report"]
+        with (patch("answer_runner.runner.read_manifest", return_value=(rows, sha)),
+              patch("answer_runner.runner.request_json", side_effect=[health, *errors]) as calls,
+              redirect_stderr(io.StringIO()) as log, self.assertRaises(SystemExit)):
+            self.invoke("answers", "--service-cutoff", "0.85", "--rag-revision", "fix", "--arm", "rag")
+        self.assertEqual(calls.call_count, 4)
+        self.assertIn("three failed requests", log.getvalue())

@@ -84,6 +84,35 @@ under the original plan, then exact membership under the separately derived
 10,715-ID plan. It records the source hash and exclusion. No replacement,
 changed question set, relaxed gold exclusion or synthetic import receipt.
 
+## Answer protocol amendment after interruption (#100)
+
+The original run stopped with 67 RAG and 107 baseline rows after 41 RAG
+HTTP 503s. Diagnostics on report IDs 10401824, 10473855, 10605400 and
+10922093 showed grouped markers and output truncation. Disclose this report
+exposure and the post-freeze format change with any comparison. This is an
+amended evaluation, not an untouched confirmation of the original protocol.
+No label-based tuning. Keep the original freeze, cutoff, data, retrieval,
+weights, seeds and decoding settings. Do not count errors as abstentions.
+
+Use `--revision af991dbe343694d8611871f6b3b8f5d51060d1ee` as before.
+For the amended comparison only, append
+`--rag-revision fb16321b63796bd023bef792f55ec1acb806d527` to both answers
+and replay. Before starting, copy only the validated original `no-rag/`
+directory unchanged into a fresh `report-answers-v2/`. Never import old RAG
+rows. Run `live answers --service-cutoff "$ANSWER_SCORE_CUTOFF" --arm rag`
+with the revised service, then `--arm no-rag` with the original service.
+Restore the identical stores, check the deployed revision and run eligible
+verification before each invocation. Each arm pins its own service revision;
+all other parameters must agree. Exit 2 refers to missing rows in the active
+arm; three errors stop that invocation for inspection. Replay still requires
+all 500 pairs. Use a fresh `labels-v2.csv`; results go to `summary-v2.json`.
+
+Only evaluation RAG generation changes. Each supported answer and its one
+or two findings are bounded claims with explicit source arrays. The service
+renders selected answer sources as separate markers, never guesses missing
+sources, and still rejects malformed or out-of-range claims. An explicit
+negative evidence flag still yields abstention. Diagnostic calls are unscored.
+
 ## Human review
 
 Open the UTF-8 CSV as text. For each key finding, compare it only with its
