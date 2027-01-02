@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import string
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
@@ -394,6 +395,33 @@ def test_reject_invalid_structured_claim(service, claim, field):
     client, _, generate = service
     generate.return_value = json.dumps({**EVIDENCE, field: claim if field == "answer" else [claim]})
     assert post(client, decision=True).status_code == 503
+    generate.assert_awaited_once()
+
+
+def test_eval_rag_claim_grammar_limits_plain_json_text(service):
+    client, _, generate = service
+    generate.return_value = json.dumps(EVIDENCE)
+    assert post(client, decision=True).status_code == 200
+    generate.assert_awaited_once()
+    schema = generate.await_args.kwargs["output_format"]
+    pattern = schema["$defs"]["CitedClaim"]["properties"]["text"]["pattern"]
+    assert re.fullmatch(pattern, "Participants’ measurements improved by 5%.")
+    assert re.fullmatch(pattern, "x" * 220)
+    for invalid in (
+        "", "x" * 221, 'Claim", "key_findings": {"text": "Finding', "Claim [1]", "Claim\\q",
+        *(f"Claim{chr(i)}" for i in range(32)),
+    ):
+        assert not re.fullmatch(pattern, invalid)
+
+
+def test_unescaped_claim_quote_remains_service_error(service):
+    client, _, generate = service
+    generate.return_value = json.dumps(EVIDENCE).replace(
+        EVIDENCE["answer"]["text"], 'The trial measured "sleep duration".',
+    )
+    response = post(client, decision=True)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Ollama returned malformed answer JSON"}
     generate.assert_awaited_once()
 
 

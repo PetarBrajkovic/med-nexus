@@ -73,8 +73,9 @@ EVIDENCE_DECISION = TypeAdapter(MissingEvidence | SupportedDecision)
 
 def evidence_format(chunk_count: int) -> dict:
     schema = EVIDENCE_DECISION.json_schema()
-    citations = schema["$defs"]["CitedClaim"]["properties"]["citations"]
-    citations["items"]["enum"] = list(range(1, chunk_count + 1))
+    claim = schema["$defs"]["CitedClaim"]["properties"]
+    claim["text"]["pattern"] = r'^[^\[\]"\\\x00-\x1F]{1,220}$'
+    claim["citations"]["items"]["enum"] = list(range(1, chunk_count + 1))
     return schema
 
 
