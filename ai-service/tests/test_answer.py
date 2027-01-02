@@ -24,6 +24,13 @@ GENERATED = {
 }
 
 
+EVIDENCE = {
+    "evidence_available": True, "decision": "maybe",
+    "answer": {"text": "The trial measured sleep duration.", "citations": [1]},
+    "key_findings": GENERATED["key_findings"],
+}
+
+
 def chunk(index=3, text=ORIGINAL, score=0.5):
     return SearchChunk(document_id=DOC, chunk_index=index, text=text, page=2, section="Methods", score=score)
 
@@ -297,7 +304,7 @@ def test_eval_without_retrieval_rejects_fake_citations(service):
 @pytest.mark.parametrize("decision", [None, "unknown"])
 def test_eval_answer_requires_valid_decision(service, decision):
     client, _, generate = service
-    generate.return_value = json.dumps({**GENERATED, "evidence_available": True, "decision": decision})
+    generate.return_value = json.dumps({**EVIDENCE, "decision": decision})
     assert post(client, decision=True).status_code == 503
 
 
@@ -310,7 +317,7 @@ def test_eval_rejects_uncited_verdict_or_quoted_null(service, output):
     generate.return_value = json.dumps({"evidence_available": True, **output})
     response = post(client, decision=True)
     assert response.status_code == 503
-    assert response.json()["detail"] == "Ollama returned invalid answer citations"
+    assert response.json()["detail"] == "Ollama returned malformed answer JSON"
     generate.assert_awaited_once()
 
 
@@ -319,7 +326,7 @@ def test_eval_rejects_uncited_verdict_or_quoted_null(service, output):
     {"evidence_available": False, "decision": "no"},
     {"evidence_available": 0},
     {"evidence_available": True},
-    {**GENERATED, "decision": "yes"},
+    {k: v for k, v in EVIDENCE.items() if k != "evidence_available"},
 ])
 def test_inconsistent_evidence_decision_is_not_an_abstention(service, output):
     client, _, generate = service
@@ -362,12 +369,41 @@ def test_finding_marker_redundant_with_citations_is_rendered_once(service):
 
 def test_eval_with_retrieval_returns_decision_and_citations(service):
     client, retrieve, generate = service
-    generate.return_value = json.dumps({**GENERATED, "evidence_available": True, "decision": "maybe"})
+    generate.return_value = json.dumps(EVIDENCE)
     response = post(client, decision=True)
     assert response.status_code == 200
     assert response.json()["decision"] == "maybe"
+    assert response.json()["answer"] == "The trial measured sleep duration. [1]"
+    schema = generate.await_args.kwargs["output_format"]["$defs"]
+    assert schema["CitedClaim"]["properties"]["citations"]["items"]["enum"] == [1]
+    assert schema["SupportedDecision"]["properties"]["key_findings"]["maxItems"] == 2
     assert response.json()["citations"] == [
         {"marker": 1, "document_id": str(DOC), "chunk_index": 3},
     ]
     retrieve.assert_called_once()
     generate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("claim", [
+    {"text": "Measured", "citations": []}, {"text": "Measured", "citations": [0]},
+    {"text": "Measured", "citations": [2]}, {"text": "Measured", "citations": [True]},
+    {"text": "Measured [1, 2]", "citations": [1]}, {"text": "...", "citations": [1]},
+])
+@pytest.mark.parametrize("field", ["answer", "key_findings"])
+def test_reject_invalid_structured_claim(service, claim, field):
+    client, _, generate = service
+    generate.return_value = json.dumps({**EVIDENCE, field: claim if field == "answer" else [claim]})
+    assert post(client, decision=True).status_code == 503
+    generate.assert_awaited_once()
+
+
+def test_render_model_sources_as_separate_markers(service):
+    client, retrieve, generate = service
+    retrieve.return_value = SearchResponse(chunks=[chunk(), chunk(index=4)])
+    generate.return_value = json.dumps({
+        **EVIDENCE, "answer": {"text": "Measured duration", "citations": [2, 1]},
+    })
+    response = post(client, decision=True)
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Measured duration [2][1]"
+    assert [(c["marker"], c["chunk_index"]) for c in response.json()["citations"]] == [(1, 3), (2, 4)]
